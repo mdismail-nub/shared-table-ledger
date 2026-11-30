@@ -192,7 +192,9 @@ void AuthController::createGuestSession(
     auto sessionOpt = g_authService->createGuestSession(code, memberId, name, phone, room);
     if (!sessionOpt.has_value()) {
         auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
-            Json::Value v; v["error"] = "Invalid invitation code"; return v;
+            Json::Value v;
+            v["error"] = "This invitation code is invalid or expired. Ask the mess admin for the current code.";
+            return v;
         }()));
         resp->setStatusCode(drogon::k404NotFound);
         resp->addHeader("Access-Control-Allow-Origin", "*");

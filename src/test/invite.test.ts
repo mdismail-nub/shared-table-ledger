@@ -4,6 +4,7 @@ import {
   decodeInviteToken,
   createMessInviteLink,
   parseInviteFromUrl,
+  getInviteCodeFromSearch,
 } from "@/lib/invite";
 
 describe("Mess Invitation Link and Token System", () => {
@@ -81,5 +82,19 @@ describe("Mess Invitation Link and Token System", () => {
     expect(shortLink).toContain("code=998877");
     expect(shortLink).not.toContain("mc=3"); // member count NOT in short link
     expect(shortLink.length).toBeLessThan(100);
+  });
+
+  it("extracts the same validated code from short and legacy links", () => {
+    expect(getInviteCodeFromSearch("?code=998877")).toBe("998877");
+
+    const token = encodeInviteToken({
+      id: "mess_legacy",
+      name: "Legacy Mess",
+      manager: "Admin",
+      code: "112233",
+    });
+    expect(getInviteCodeFromSearch(`?join=1&t=${token}`)).toBe("112233");
+    expect(getInviteCodeFromSearch("?code=12a456")).toBeNull();
+    expect(getInviteCodeFromSearch("?code=12345")).toBeNull();
   });
 });

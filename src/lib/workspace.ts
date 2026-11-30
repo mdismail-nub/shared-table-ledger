@@ -32,14 +32,24 @@ export interface WorkspacePayload {
   userId: string | null;
 }
 
+function workspaceScope(): string {
+  const memberSession = getMemberSession();
+  if (memberSession) return `member:${memberSession.messId || memberSession.code}`;
+  const adminSession = getAdminSession();
+  if (adminSession) return `admin:${adminSession.messId}`;
+  return "authenticated";
+}
+
 export const workspaceOptions = (month = currentMonth()) =>
   queryOptions<WorkspacePayload>({
-    queryKey: ["workspace", month],
+    queryKey: ["workspace", workspaceScope(), month],
     refetchInterval: 3000,
     refetchOnWindowFocus: true,
     queryFn: async (): Promise<WorkspacePayload> => {
       const memberSession = getMemberSession();
       if (memberSession?.code) {
+        let backendError =
+          cppApi.getConfigStatus().errorMessage || "Could not load the current mess workspace.";
         // 1. Primary: C++ Drogon REST Backend (when available)
         if (cppApi.isAvailable()) {
           try {
@@ -62,13 +72,27 @@ export const workspaceOptions = (month = currentMonth()) =>
               return cppRes.data;
             }
             if (cppRes.error && cppApi.isProduction()) {
+              backendError = cppRes.error;
               console.warn(`[Workspace C++ Error] ${cppRes.error}`);
             }
           } catch (err) {
             if (cppApi.isProduction()) {
+              backendError = err instanceof Error ? err.message : "C++ backend request failed.";
               console.warn("[Workspace C++ Connection Failed]", err);
             }
           }
+        }
+
+        if (cppApi.isProduction()) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            const cachedWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
+              memberSession.messId || memberSession.code,
+              month,
+            );
+            if (cachedWs) return cachedWs;
+            throw new Error("You are offline and no cached mess workspace is available.");
+          }
+          throw new Error(backendError);
         }
 
         try {
@@ -199,6 +223,8 @@ export const workspaceOptions = (month = currentMonth()) =>
 
       const adminSession = getAdminSession();
       if (adminSession) {
+        let backendError =
+          cppApi.getConfigStatus().errorMessage || "Could not load the current mess workspace.";
         // 1. Primary: C++ Drogon REST Backend (when available)
         if (cppApi.isAvailable()) {
           try {
@@ -220,13 +246,27 @@ export const workspaceOptions = (month = currentMonth()) =>
               return cppRes.data;
             }
             if (cppRes.error && cppApi.isProduction()) {
+              backendError = cppRes.error;
               console.warn(`[Admin Workspace C++ Error] ${cppRes.error}`);
             }
           } catch (err) {
             if (cppApi.isProduction()) {
+              backendError = err instanceof Error ? err.message : "C++ backend request failed.";
               console.warn("[Admin Workspace C++ Connection Failed]", err);
             }
           }
+        }
+
+        if (cppApi.isProduction()) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            const cachedAdminWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
+              adminSession.messId,
+              month,
+            );
+            if (cachedAdminWs) return cachedAdminWs;
+            throw new Error("You are offline and no cached mess workspace is available.");
+          }
+          throw new Error(backendError);
         }
 
         try {
@@ -426,7 +466,9 @@ export function useWorkspace() {
     targetUserId ? m.id === targetUserId || m.user_id === targetUserId : false,
   );
 
-  const myMemberId = own?.id || (data?.userId && members.some((m) => m.id === data.userId) ? data.userId : undefined);
+  const myMemberId =
+    own?.id ||
+    (data?.userId && members.some((m) => m.id === data.userId) ? data.userId : undefined);
   const myUserId = own?.user_id;
 
   // Filter notifications: normal members only see broadcasts, notices sent specifically to them, or messages they sent
