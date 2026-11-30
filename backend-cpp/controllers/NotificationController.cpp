@@ -73,6 +73,33 @@ void NotificationController::sendNotification(
 
     // Role verification: Non-admins cannot send broadcast messages to all members
     if (!isAdmin) {
+        if (!senderId.has_value()) {
+            auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
+                Json::Value v; v["error"] = "Join as a mess member before sending messages."; return v;
+            }()));
+            resp->setStatusCode(drogon::k403Forbidden);
+            callback(resp);
+            return;
+        }
+
+        const auto sender = repositories::DatabaseManager::instance().getMemberById(*senderId);
+        if (!sender.has_value() || sender->messId != messId || sender->role != "member") {
+            auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
+                Json::Value v; v["error"] = "You are not authorized to send messages in this mess."; return v;
+            }()));
+            resp->setStatusCode(drogon::k403Forbidden);
+            callback(resp);
+            return;
+        }
+        if (sender->status != "active") {
+            auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
+                Json::Value v; v["error"] = "Your membership is pending verification or is not active. Only verified members may message the admin."; return v;
+            }()));
+            resp->setStatusCode(drogon::k403Forbidden);
+            callback(resp);
+            return;
+        }
+
         if (!recipientId.has_value() || recipientId->empty()) {
             auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
                 Json::Value v; v["error"] = "Forbidden: Members can only send direct messages to the mess manager."; return v;

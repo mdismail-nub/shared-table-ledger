@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
-import { useEffect, useState, useMemo } from "react";
+import { useCallback, useEffect, useState, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Home,
@@ -21,25 +21,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { pageMeta } from "@/lib/meta";
-import { parseInviteFromUrl, createMessInviteLink, type InvitePayload } from "@/lib/invite";
+import { getInviteCodeFromSearch, createMessInviteLink, type InvitePayload } from "@/lib/invite";
 import { cppApi } from "@/lib/api-client";
-import {
-  getStoredMess,
-  saveStoredMess,
-  getAdminSession,
-  findMessByInviteCode,
-  type MessRecord,
-} from "@/lib/mess-store";
-import {
-  getMemberSession,
-  setMemberSession,
-  type Member,
-  type Mess,
-  type Meal,
-  type Expense,
-  type Payment,
-  type NotificationItem,
-} from "@/lib/data";
+import { getStoredMess, saveStoredMess, getAdminSession } from "@/lib/mess-store";
+import { setMemberSession, type Member } from "@/lib/data";
 import { APP_LOGO } from "@/lib/logo";
 
 export const Route = createFileRoute("/join")({
@@ -79,32 +64,12 @@ function JoinMessPage() {
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [lookupBusy, setLookupBusy] = useState(false);
 
-  // Invite state from URL or manual code
-  const [inviteData, setInviteData] = useState<InvitePayload | null>(() => {
-    if (typeof window !== "undefined") {
-      return parseInviteFromUrl(window.location.search);
-    }
-    return null;
-  });
+  const [inviteData, setInviteData] = useState<InvitePayload | null>(null);
   const [manualInput, setManualInput] = useState("");
 
-  // Reactive members list from server / cloud / storage / invite link
-  const [membersList, setMembersList] = useState<Member[]>(() => {
-    if (typeof window !== "undefined") {
-      const parsed = parseInviteFromUrl(window.location.search);
-      if (parsed?.id) {
-        const stored = getStoredMess(parsed.id);
-        if (stored?.members && stored.members.length > 0) {
-          return stored.members;
-        }
-        if (parsed.members && parsed.members.length > 0) {
-          return parsed.members as Member[];
-        }
-      }
-    }
-    return [];
-  });
+  const [membersList, setMembersList] = useState<Member[]>([]);
 
   // Join form state
   const [selectedMemberId, setSelectedMemberId] = useState<string>("new");
@@ -128,209 +93,89 @@ function JoinMessPage() {
     return 0;
   }, [activeMembers.length, inviteData?.memberCount]);
 
-  // Parse URL on mount
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    const parsed = parseInviteFromUrl(window.location.search);
-    if (parsed) {
-      setInviteData(parsed);
-
-      // Check if we already have full record in storage
-      const existing = getStoredMess(parsed.id);
-      if (existing?.members && existing.members.length > 0) {
-        setMembersList(existing.members);
-      } else {
-        // Initialize basic mess record in storage so member can load it
-        const newMess: Mess & { invite_code: string } = {
-          id: parsed.id,
-          owner_id: `usr_${parsed.manager.toLowerCase().replace(/\s+/g, "")}`,
-          name: parsed.name,
-          address: "Dhaka, Bangladesh",
-          manager: parsed.manager,
-          start_day: 1,
-          currency: parsed.currency || "BDT (৳)",
-          invite_code: parsed.code,
-          show_invite_to_members: true,
-          meal_categories: [
-            "Rice",
-            "Vegetables",
-            "Fish & meat",
-            "Eggs",
-            "Cooking oil",
-            "Spices",
-            "Other food",
-          ],
-          household_categories: [
-            "Wi-Fi",
-            "Electricity",
-            "Gas",
-            "Water",
-            "Cleaning",
-            "Other household",
-          ],
-        };
-
-        const initialMembers: Member[] =
-          parsed.members && parsed.members.length > 0
-            ? (parsed.members as Member[])
-            : [
-                {
-                  id: `mem_admin_${parsed.id.slice(-6)}`,
-                  user_id: newMess.owner_id,
-                  role: "admin",
-                  name: parsed.manager,
-                  phone: "",
-                  room: "A-1",
-                  joined: new Date().toISOString().slice(0, 10),
-                  status: "active",
-                  tone: "primary",
-                },
-              ];
-
-        const newRecord: MessRecord = {
-          mess: newMess,
-          members: initialMembers,
-          meals: [],
-          expenses: [],
-          payments: [],
-          notifications: [
-            {
-              id: `ntf_${Date.now()}`,
-              mess_id: parsed.id,
-              sender_id: initialMembers[0]?.id || `mem_admin_${parsed.id.slice(-6)}`,
-              recipient_id: null,
-              title: `Welcome to ${parsed.name}! 🎉`,
-              message: `You've joined ${parsed.name} managed by ${parsed.manager}.`,
-              type: "notice",
-              created_at: new Date().toISOString(),
-            },
-          ],
-        };
-
-        saveStoredMess(parsed.id, newRecord);
-        setMembersList(initialMembers);
-      }
-
-      // Try server function first to get latest members
-      import("@/lib/mess.functions")
-        .then(({ lookupMessByCodeFn }) => lookupMessByCodeFn({ data: { code: parsed.code } }))
-        .then((sRes) => {
-          if (sRes?.members && sRes.members.length > 0) {
-            setMembersList(sRes.members as Member[]);
-            const current = getStoredMess(parsed.id);
-            if (current) {
-              current.members = sRes.members as Member[];
-              saveStoredMess(parsed.id, current);
-            }
-          }
-        })
-        .catch(() => {});
-    } else {
-      // Check if URL has ?code=XXXXXX
-      const params = new URLSearchParams(window.location.search);
-      const codeParam = params.get("code");
-      if (codeParam && codeParam.length === 6) {
-        setManualInput(codeParam);
-        handleLookupCode(codeParam);
-      }
-    }
-  }, []);
-
-  // Look up code manually
-  const handleLookupCode = (code: string) => {
+  const lookupInvite = useCallback(async (code: string): Promise<InvitePayload> => {
     const clean = code.trim().replace(/\D/g, "").slice(0, 6);
-    if (clean.length !== 6) return;
-
-    const fallbackToServer = () => {
-      import("@/lib/mess.functions")
-        .then(({ lookupMessByCodeFn }) => lookupMessByCodeFn({ data: { code: clean } }))
-        .then((sRes) => {
-            if (sRes) {
-              setInviteData({
-                id: sRes.id,
-                name: sRes.name,
-                manager: sRes.manager,
-                code: clean,
-                currency: sRes.currency,
-                memberCount: sRes.members?.filter((m) => m.status === "active").length,
-                timestamp: Date.now(),
-              });
-              if (sRes.members && sRes.members.length > 0) {
-                setMembersList(sRes.members as Member[]);
-              }
-              toast.success(`Mess found: ${sRes.name}`);
-              return;
-            }
-            throw new Error("Not found on server");
-          })
-          .catch(() => {
-            // 2. Check local
-            const local = findMessByInviteCode(clean);
-            if (local) {
-              setInviteData({
-                id: local.mess.id,
-                name: local.mess.name,
-                manager: local.mess.manager,
-                code: clean,
-                currency: local.mess.currency,
-                memberCount: local.members?.filter((m) => m.status === "active").length,
-                timestamp: Date.now(),
-              });
-              if (local.members && local.members.length > 0) {
-                setMembersList(local.members);
-              }
-              toast.success(`Mess found: ${local.mess.name}`);
-            } else {
-              toast.error("Mess not found for this 6-digit code. Please check with your mess admin.");
-            }
-          });
-    };
+    if (!/^\d{6}$/.test(clean)) {
+      throw new Error("Enter a valid 6-digit invitation code.");
+    }
 
     const config = cppApi.getConfigStatus();
     if (config.isProduction && !config.isConfigured) {
-      toast.error(config.errorMessage || "Production C++ backend is not configured.");
-      return;
+      throw new Error(config.errorMessage || "Production C++ backend is not configured.");
     }
 
     if (cppApi.isAvailable()) {
-      cppApi.workspace.previewMess(clean)
-        .then((cppRes) => {
-          if (cppRes.data && !cppRes.error) {
-            setInviteData({
-              id: cppRes.data.id,
-              name: cppRes.data.name,
-              manager: cppRes.data.manager,
-              code: clean,
-              currency: cppRes.data.currency,
-              memberCount: cppRes.data.members?.filter((m) => m.status === "active").length,
-              timestamp: Date.now(),
-            });
-            if (cppRes.data.members && cppRes.data.members.length > 0) {
-              setMembersList(cppRes.data.members);
-            }
-            toast.success(`Mess found: ${cppRes.data.name}`);
-            return;
-          }
-          if (config.isProduction) {
-            toast.error(cppRes.error || "Mess not found with this code on the C++ backend.");
-            return;
-          }
-          fallbackToServer();
-        })
-        .catch((err) => {
-          if (config.isProduction) {
-            toast.error(err instanceof Error ? err.message : "Failed to query C++ backend.");
-            return;
-          }
-          fallbackToServer();
-        });
-    } else if (config.isProduction) {
-      toast.error(config.errorMessage || "Production C++ backend is not configured.");
-    } else {
-      fallbackToServer();
+      const cppRes = await cppApi.workspace.previewMess(clean);
+      if (cppRes.data && !cppRes.error) {
+        return {
+          id: cppRes.data.id,
+          name: cppRes.data.name,
+          manager: cppRes.data.manager,
+          code: clean,
+          currency: cppRes.data.currency,
+          memberCount: cppRes.data.members?.filter((m) => m.status === "active").length,
+          members: cppRes.data.members,
+          timestamp: Date.now(),
+        };
+      }
+      if (config.isProduction) {
+        throw new Error(
+          cppRes.error ||
+            "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
+        );
+      }
     }
-  };
+
+    const { lookupMessByCodeFn } = await import("@/lib/mess.functions");
+    const serverResult = await lookupMessByCodeFn({ data: { code: clean } });
+    if (serverResult) {
+      return {
+        id: serverResult.id,
+        name: serverResult.name,
+        manager: serverResult.manager,
+        code: clean,
+        currency: serverResult.currency,
+        memberCount: serverResult.members?.filter((m) => m.status === "active").length,
+        members: serverResult.members as Member[],
+        timestamp: Date.now(),
+      };
+    }
+
+    throw new Error(
+      "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
+    );
+  }, []);
+
+  const handleLookupCode = useCallback(
+    async (code: string) => {
+      setLookupBusy(true);
+      try {
+        const resolved = await lookupInvite(code);
+        setInviteData(resolved);
+        setMembersList((resolved.members ?? []) as Member[]);
+        toast.success(`Mess found: ${resolved.name}`);
+      } catch (err) {
+        setInviteData(null);
+        setMembersList([]);
+        toast.error(err instanceof Error ? err.message : "Failed to validate invitation.");
+      } finally {
+        setLookupBusy(false);
+      }
+    },
+    [lookupInvite],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const rawCode = params.get("code");
+    const code = getInviteCodeFromSearch(window.location.search);
+    if (rawCode !== null || code) {
+      const inviteCode = code || rawCode || "";
+      setManualInput(inviteCode);
+      void handleLookupCode(inviteCode);
+    }
+  }, [handleLookupCode]);
 
   // Short invite link for sharing — just /join?code=XXXXXX
   const shareableUrl = useMemo(() => {
@@ -380,90 +225,30 @@ function JoinMessPage() {
     setBusy(true);
 
     try {
-      // 1. Fetch latest record from server or cloud if not yet loaded locally
-      let currentRecord = getStoredMess(inviteData.id);
-      if (!currentRecord || currentRecord.members.length === 0) {
-        try {
-          const { loadWorkspaceByCodeFn } = await import("@/lib/mess.functions");
-          const sRes = await loadWorkspaceByCodeFn({
-            data: { code: inviteData.code, month: new Date().toISOString().slice(0, 7) },
-          });
-          if (sRes?.mess) {
-            currentRecord = {
-              mess: sRes.mess,
-              members: (sRes.members ?? []) as Member[],
-              meals: (sRes.meals ?? []) as Meal[],
-              expenses: (sRes.expenses ?? []) as Expense[],
-              payments: (sRes.payments ?? []) as Payment[],
-              notifications: (sRes.notifications ?? []) as NotificationItem[],
-            };
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      if (!currentRecord) {
-        // Fallback baseline only if completely unreachable
-        const newMess: Mess & { invite_code: string } = {
-          id: inviteData.id,
-          owner_id: `usr_${inviteData.manager.toLowerCase().replace(/\s+/g, "")}`,
-          name: inviteData.name,
-          address: "Dhaka, Bangladesh",
-          manager: inviteData.manager,
-          start_day: 1,
-          currency: inviteData.currency || "BDT (৳)",
-          invite_code: inviteData.code,
-          show_invite_to_members: true,
-          meal_categories: [
-            "Rice",
-            "Vegetables",
-            "Fish & meat",
-            "Eggs",
-            "Cooking oil",
-            "Spices",
-            "Other food",
-          ],
-          household_categories: [
-            "Wi-Fi",
-            "Electricity",
-            "Gas",
-            "Water",
-            "Cleaning",
-            "Other household",
-          ],
-        };
-        const fallbackMembers: Member[] =
-          membersList.length > 0
-            ? [...membersList]
-            : inviteData.members && inviteData.members.length > 0
-              ? [...(inviteData.members as Member[])]
-              : [];
-
-        currentRecord = {
-          mess: newMess,
-          members: fallbackMembers,
-          meals: [],
-          expenses: [],
-          payments: [],
-          notifications: [],
-        };
-      }
+      const currentInvite = await lookupInvite(inviteData.code);
+      const currentMembers = (currentInvite.members ?? []) as Member[];
 
       let memberIdToUse = "";
       let memberNameToUse = "";
       const isNewMember = selectedMemberId === "new";
 
       if (!isNewMember) {
-        // Linked to existing member
-        const found = currentRecord.members.find((m) => m.id === selectedMemberId);
-        if (found) {
-          memberIdToUse = found.id;
-          memberNameToUse = found.name;
+        const found = currentMembers.find((m) => m.id === selectedMemberId);
+        if (
+          !found ||
+          found.role !== "member" ||
+          found.status === "left" ||
+          found.status === "rejected"
+        ) {
+          throw new Error(
+            "This member invitation is no longer available. Ask the mess admin for a current invitation.",
+          );
         }
+        memberIdToUse = found.id;
+        memberNameToUse = found.name;
       }
 
-      if (!memberIdToUse && isNewMember) {
+      if (isNewMember) {
         const cleanName = memberName.trim();
         if (!cleanName) {
           throw new Error("Please enter your name to join.");
@@ -483,25 +268,29 @@ function JoinMessPage() {
           const cppSession = await cppApi.auth.createGuestSession(
             isNewMember
               ? {
-                  code: inviteData.code,
+                  code: currentInvite.code,
                   name: memberNameToUse,
                   phone: phone.trim(),
                   room: room.trim() || "Unassigned",
                 }
               : {
-                  code: inviteData.code,
+                  code: currentInvite.code,
                   memberId: memberIdToUse,
                 },
           );
           if (cppSession.data?.token) {
+            if (cppSession.data.mess_id !== currentInvite.id) {
+              throw new Error("The invitation resolved to a different mess. Please try again.");
+            }
             guestToken = cppSession.data.token;
             if (cppSession.data.member_id) {
               memberIdToUse = cppSession.data.member_id;
             }
           } else if (config.isProduction) {
-            toast.error(cppSession.error || "Failed to create session on C++ backend.");
-            setBusy(false);
-            return;
+            throw new Error(
+              cppSession.error ||
+                "This invitation could not be used. It may have expired or already been revoked.",
+            );
           }
         } catch (err) {
           if (config.isProduction) {
@@ -518,76 +307,44 @@ function JoinMessPage() {
         const sessionRes = await createGuestSessionFn({
           data: isNewMember
             ? {
-                code: inviteData.code,
+                code: currentInvite.code,
                 name: memberNameToUse,
                 phone: phone.trim(),
                 room: room.trim() || "Unassigned",
               }
-            : { code: inviteData.code, memberId: memberIdToUse },
+            : { code: currentInvite.code, memberId: memberIdToUse },
         });
         if (!sessionRes?.token) {
-          throw new Error("The member service did not create a session.");
+          throw new Error(
+            "This invitation could not be used. It may have expired or already been revoked.",
+          );
         }
         if (isNewMember && !sessionRes.memberId) {
           throw new Error("The member service did not return the new member record.");
+        }
+        if (sessionRes.messId !== currentInvite.id) {
+          throw new Error("The invitation resolved to a different mess. Please try again.");
         }
         guestToken = sessionRes.token;
         if (sessionRes.memberId) memberIdToUse = sessionRes.memberId;
       }
 
-      if (isNewMember) {
-        const newMemId =
-          memberIdToUse || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const tonePalette = ["mint", "peach", "lime", "cyan"] as const;
-        const assignedTone =
-          tonePalette[currentRecord.members.length % tonePalette.length] || "mint";
-
-        const newMem: Member = {
-          id: newMemId,
-          user_id: null,
-          role: "member",
-          name: memberNameToUse,
-          phone: phone.trim(),
-          room: room.trim() || "Unassigned",
-          joined: new Date().toISOString().slice(0, 10),
-          status: "new",
-          tone: assignedTone,
-        };
-
-        if (!currentRecord.members.some((m) => m.id === newMemId)) {
-          currentRecord.members.push(newMem);
-        }
-
-        // Add notice to local mess notifications
-        currentRecord.notifications.unshift({
-          id: `ntf_${Date.now()}`,
-          mess_id: inviteData.id,
-          sender_id: newMemId,
-          recipient_id: null,
-          title: "New Member Joined 🎉",
-          message: `${memberNameToUse} joined the mess via invite link.`,
-          type: "notice",
-          created_at: new Date().toISOString(),
-        });
-
-        memberIdToUse = newMemId;
+      if (!memberIdToUse) {
+        throw new Error("The member service did not return a member record.");
       }
-
-      // Keep a local cache for offline reads; the server session above is authoritative.
-      saveStoredMess(inviteData.id, currentRecord);
 
       // Set member session
       setMemberSession({
-        code: inviteData.code,
-        messId: inviteData.id,
-        messName: inviteData.name,
+        code: currentInvite.code,
+        messId: currentInvite.id,
+        messName: currentInvite.name,
         memberId: memberIdToUse,
         memberName: memberNameToUse,
         token: guestToken,
       });
 
       await qc.invalidateQueries();
-      toast.success(`Welcome to ${inviteData.name}, ${memberNameToUse}! 🎉`);
+      toast.success(`Welcome to ${currentInvite.name}, ${memberNameToUse}! 🎉`);
       await navigate({ to: "/dashboard" });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to join mess. Please try again.");
@@ -953,9 +710,9 @@ function JoinMessPage() {
                 />
                 <Button
                   onClick={() => handleLookupCode(manualInput)}
-                  disabled={manualInput.trim().length !== 6}
+                  disabled={lookupBusy || manualInput.trim().length !== 6}
                 >
-                  Find Mess
+                  {lookupBusy ? "Checking..." : "Find Mess"}
                 </Button>
               </div>
             </div>

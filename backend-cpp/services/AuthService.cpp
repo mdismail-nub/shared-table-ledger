@@ -173,10 +173,11 @@ std::optional<models::GuestSession> AuthService::createGuestSession(
         newMem.tone = assignedTone;
         newMem.createdAt = utils::DateUtils::getCurrentLocalDate();
 
-        if (db.addMember(newMem)) {
-            resolvedMemberId = newMem.id;
-            createdMember = newMem;
+        if (!db.addMember(newMem)) {
+            return std::nullopt;
         }
+        resolvedMemberId = newMem.id;
+        createdMember = newMem;
     }
 
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(

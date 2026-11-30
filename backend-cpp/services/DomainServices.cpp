@@ -216,21 +216,25 @@ std::pair<bool, std::string> NotificationService::sendNotification(
         });
     };
 
-    if (senderId.has_value()) {
-        const auto sender = findMember(*senderId);
-        if (sender == members.end()) return {false, "Sender is not a member of this mess."};
-        if (sender->role == "member") {
-            if (sender->status != "active") {
-                return {false, "Only verified members may message the mess admin."};
-            }
-            if (!recipientId.has_value()) {
-                return {false, "Members can only send direct messages to the mess admin."};
-            }
-            const auto recipient = findMember(*recipientId);
-            if (recipient == members.end() || recipient->role != "admin") {
-                return {false, "Members can only message an admin of this mess."};
-            }
+    if (!senderId.has_value() || senderId->empty()) {
+        return {false, "An authenticated mess member is required to send messages."};
+    }
+
+    const auto sender = findMember(*senderId);
+    if (sender == members.end()) return {false, "Sender is not a member of this mess."};
+    if (sender->status != "active") {
+        return {false, "Only verified members may send messages."};
+    }
+    if (sender->role == "member") {
+        if (!recipientId.has_value()) {
+            return {false, "Members can only send direct messages to the mess admin."};
         }
+        const auto recipient = findMember(*recipientId);
+        if (recipient == members.end() || recipient->role != "admin") {
+            return {false, "Members can only message an admin of this mess."};
+        }
+    } else if (sender->role != "admin") {
+        return {false, "Only mess members may send messages."};
     }
     if (recipientId.has_value() && findMember(*recipientId) == members.end()) {
         return {false, "Recipient is not a member of this mess."};

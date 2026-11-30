@@ -83,15 +83,17 @@ export function createMessInviteLink(params: {
   code: string;
   currency?: string | undefined;
   memberCount?: number | undefined;
-  members?: Array<{
-    id: string;
-    name: string;
-    role?: "admin" | "member";
-    room?: string;
-    phone?: string;
-    status?: "active" | "new" | "rejected" | "left";
-    tone?: string;
-  }> | undefined;
+  members?:
+    | Array<{
+        id: string;
+        name: string;
+        role?: "admin" | "member";
+        room?: string;
+        phone?: string;
+        status?: "active" | "new" | "rejected" | "left";
+        tone?: string;
+      }>
+    | undefined;
 }): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   // Short link — just the 6-digit code. The join page looks up mess details.
@@ -143,4 +145,12 @@ export function parseInviteFromUrl(search: string): InvitePayload | null {
   } catch {
     return null;
   }
+}
+
+export function getInviteCodeFromSearch(search: string): string | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search);
+  const code = params.get("code") ?? parseInviteFromUrl(search)?.code;
+  const clean = code?.trim();
+  return clean && /^\d{6}$/.test(clean) ? clean : null;
 }

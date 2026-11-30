@@ -110,7 +110,9 @@ void WorkspaceController::previewMessByCode(
     auto messOpt = db.getMessByInviteCode(code);
     if (!messOpt.has_value()) {
         auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
-            Json::Value v; v["error"] = "No mess found with that invitation code."; return v;
+            Json::Value v;
+            v["error"] = "No mess found for that invitation code. It may be invalid, expired, or replaced by a newer code.";
+            return v;
         }()));
         resp->setStatusCode(drogon::k404NotFound);
         resp->addHeader("Access-Control-Allow-Origin", "*");

@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { createElement, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderHook, waitFor } from "@testing-library/react";
 import {
   getStoredMess,
   ensureStoredMess,
@@ -11,9 +14,10 @@ import {
   setAdminSession,
   clearAdminSession,
 } from "@/lib/mess-store";
-import { db } from "@/lib/data";
+import { db, useInviteCode } from "@/lib/data";
 import { serverSaveRecord } from "@/lib/server-storage.server";
 import { cppApi } from "@/lib/api-client";
+import { workspaceOptions } from "@/lib/workspace";
 
 describe("Mess Context Resolution & Operation Reliability Suite", () => {
   beforeEach(() => {
@@ -125,6 +129,58 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
   });
 
   describe("3. Frontend db operations with C++ API delegation", () => {
+    it("loads the current invite code from the backend instead of a stale login session", async () => {
+      setAdminSession({
+        userId: "usr_admin_1",
+        email: "admin@test.com",
+        name: "Admin User",
+        messId: "mess_cpp_123",
+        token: "mock_jwt_token",
+        inviteCode: "111111",
+        createdAt: "2026-11-17",
+      });
+
+      vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
+      vi.spyOn(cppApi, "isProduction").mockReturnValue(false);
+      const getInviteCodeSpy = vi.spyOn(cppApi.settings, "getInviteCode").mockResolvedValue({
+        data: { success: true, code: "222222" },
+        error: null,
+      });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient, children });
+
+      const { result } = renderHook(() => useInviteCode(), { wrapper });
+      await waitFor(() => expect(result.current.data).toBe("222222"));
+
+      expect(getInviteCodeSpy).toHaveBeenCalledOnce();
+      queryClient.clear();
+    });
+
+    it("scopes workspace cache keys to the active mess", () => {
+      setAdminSession({
+        userId: "usr_admin_1",
+        email: "admin@test.com",
+        name: "Admin User",
+        messId: "mess_a",
+        token: "token_a",
+        createdAt: "2026-11-17",
+      });
+      const messAKey = workspaceOptions("2026-11").queryKey;
+
+      setAdminSession({
+        userId: "usr_admin_2",
+        email: "other@test.com",
+        name: "Other Admin",
+        messId: "mess_b",
+        token: "token_b",
+        createdAt: "2026-11-17",
+      });
+      const messBKey = workspaceOptions("2026-11").queryKey;
+
+      expect(messAKey).not.toEqual(messBKey);
+    });
+
     it("db.from('mess_expenses').insert dispatches to cppApi when available", async () => {
       const addSpy = vi.spyOn(cppApi.expenses, "add").mockResolvedValue({
         data: { success: true, id: "exp_cpp_mock_123" },
@@ -151,7 +207,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         expect.objectContaining({
           category: "Groceries",
           amount: 300,
-        })
+        }),
       );
       expect(res.error).toBeNull();
       expect((res.data as unknown as { id: string }).id).toBe("exp_cpp_mock_123");
@@ -182,7 +238,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         expect.objectContaining({
           member_id: "mem_2",
           amount: 2000,
-        })
+        }),
       );
       expect(res.error).toBeNull();
       expect((res.data as unknown as { id: string }).id).toBe("pay_cpp_mock_456");

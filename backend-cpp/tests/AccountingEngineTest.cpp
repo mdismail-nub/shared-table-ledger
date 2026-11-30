@@ -5,6 +5,8 @@
 #include <string>
 #include <sstream>
 #include "../services/AccountingEngine.h"
+#include "../services/AuthService.h"
+#include "../services/DomainServices.h"
 #include "../utils/Crypto.h"
 #include "../utils/JwtHelper.h"
 #include "../utils/CsvHelper.h"
@@ -357,6 +359,120 @@ void testInviteCodeManagement() {
     TEST_ASSERT(newFound->id == "test-mess-invite-uuid", "New invite code maps to original mess id");
 }
 
+void testMemberJoinVerificationAndMessagingAuthorization() {
+    std::cout << "\n--- Testing Member Join, Verification & Message Authorization ---\n";
+
+    auto &db = repositories::DatabaseManager::instance();
+    db.init("", "");
+
+    models::Mess mess;
+    mess.id = utils::Crypto::generateUuid();
+    mess.ownerId = utils::Crypto::generateUuid();
+    mess.name = "Verification Test Mess";
+    mess.manager = "Test Admin";
+    mess.inviteCode = utils::Crypto::generateInviteCode();
+    TEST_ASSERT(db.createMess(mess), "Verification test mess is persisted");
+
+    models::Member admin;
+    admin.id = utils::Crypto::generateUuid();
+    admin.messId = mess.id;
+    admin.role = "admin";
+    admin.name = "Test Admin";
+    admin.status = "active";
+    TEST_ASSERT(db.addMember(admin), "Admin member is persisted");
+
+    models::Mess otherMess;
+    otherMess.id = utils::Crypto::generateUuid();
+    otherMess.ownerId = utils::Crypto::generateUuid();
+    otherMess.name = "Other Test Mess";
+    otherMess.manager = "Other Admin";
+    otherMess.inviteCode = utils::Crypto::generateInviteCode();
+    TEST_ASSERT(db.createMess(otherMess), "Second mess is persisted for isolation checks");
+
+    models::Member otherAdmin;
+    otherAdmin.id = utils::Crypto::generateUuid();
+    otherAdmin.messId = otherMess.id;
+    otherAdmin.role = "admin";
+    otherAdmin.name = "Other Admin";
+    otherAdmin.status = "active";
+    TEST_ASSERT(db.addMember(otherAdmin), "Second mess admin is persisted");
+
+    services::AuthService auth("test-secret");
+    const auto firstSession = auth.createGuestSession(
+        mess.inviteCode, std::nullopt, "First Member", std::nullopt, std::nullopt
+    );
+    const auto secondSession = auth.createGuestSession(
+        mess.inviteCode, std::nullopt, "Second Member", std::nullopt, std::nullopt
+    );
+    TEST_ASSERT(firstSession.has_value() && firstSession->memberId.has_value(),
+        "First invitation join creates a member session");
+    TEST_ASSERT(secondSession.has_value() && secondSession->memberId.has_value(),
+        "Second invitation join creates a separate member session");
+
+    const auto firstMemberId = firstSession->memberId.value();
+    const auto secondMemberId = secondSession->memberId.value();
+    auto firstMember = db.getMemberById(firstMemberId);
+    auto secondMember = db.getMemberById(secondMemberId);
+    TEST_ASSERT(firstMember.has_value() && firstMember->status == "new",
+        "Newly joined members start pending verification");
+    TEST_ASSERT(secondMember.has_value() && secondMember->status == "new",
+        "Multiple joins are both retained as pending members");
+
+    TEST_ASSERT(
+        services::MemberService::updateStatus(mess.id, firstMemberId, "active"),
+        "Admin approval updates member status"
+    );
+    TEST_ASSERT(
+        db.getMemberById(firstMemberId)->status == "active",
+        "Approved status is persisted in the member repository"
+    );
+    TEST_ASSERT(
+        services::MemberService::updateStatus(mess.id, secondMemberId, "rejected"),
+        "Admin rejection updates member status"
+    );
+    TEST_ASSERT(
+        db.getMemberById(secondMemberId)->status == "rejected",
+        "Rejected status is persisted in the member repository"
+    );
+
+    const auto pendingSession = auth.createGuestSession(
+        mess.inviteCode, std::nullopt, "Pending Member", std::nullopt, std::nullopt
+    );
+    TEST_ASSERT(pendingSession.has_value() && pendingSession->memberId.has_value(),
+        "Pending member session is created for authorization checks");
+    const auto pendingMemberId = pendingSession->memberId.value();
+
+    const auto anonymousMessage = services::NotificationService::sendNotification(
+        mess.id, std::nullopt, admin.id, "Anonymous", "Should be blocked", "notice"
+    );
+    TEST_ASSERT(!anonymousMessage.first, "Session without a member identity cannot send messages");
+
+    const auto pendingMessage = services::NotificationService::sendNotification(
+        mess.id, pendingMemberId, admin.id, "Pending", "Should be blocked", "notice"
+    );
+    TEST_ASSERT(!pendingMessage.first, "Unverified member cannot message the admin");
+
+    const auto memberToMember = services::NotificationService::sendNotification(
+        mess.id, firstMemberId, pendingMemberId, "Direct", "Wrong recipient", "notice"
+    );
+    TEST_ASSERT(!memberToMember.first, "Verified member cannot message another member");
+
+    const auto crossMessMessage = services::NotificationService::sendNotification(
+        mess.id, firstMemberId, otherAdmin.id, "Cross-mess", "Should be blocked", "notice"
+    );
+    TEST_ASSERT(!crossMessMessage.first, "A message cannot target a member from another mess");
+
+    const auto verifiedMessage = services::NotificationService::sendNotification(
+        mess.id, firstMemberId, admin.id, "Verified", "Allowed message", "notice"
+    );
+    TEST_ASSERT(verifiedMessage.first, "Verified member can message the mess admin");
+
+    const auto adminMessage = services::NotificationService::sendNotification(
+        mess.id, admin.id, firstMemberId, "Admin reply", "Allowed reply", "notice"
+    );
+    TEST_ASSERT(adminMessage.first, "Admin can send a direct message to a member");
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << "  Shared Table Ledger — C++ Backend Automated Tests     \n";
@@ -371,6 +487,7 @@ int main() {
     testValidationRules();
     testAccountingEdgeCases();
     testInviteCodeManagement();
+    testMemberJoinVerificationAndMessagingAuthorization();
 
     std::cout << "\n========================================================\n";
     std::cout << "  ALL C++ UNIT TESTS PASSED SUCCESSFULLY! (100% GREEN)  \n";

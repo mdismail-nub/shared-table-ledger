@@ -7,6 +7,7 @@ import { buildLedger, mealRate } from "./accounting";
 import type { Tone } from "@/components/app/ui";
 import {
   getAdminSession,
+  setAdminSession,
   clearAdminSession,
   ADMIN_SESSION_KEY,
   getMessDataById,
@@ -318,42 +319,60 @@ export function useMess() {
   });
 }
 export function useInviteCode() {
+  const adminSession = getAdminSession();
+  const memberSession = getMemberSession();
   return useQuery({
-    queryKey: ["invite"],
+    queryKey: ["invite", adminSession?.messId ?? memberSession?.messId ?? "authenticated"],
     queryFn: async () => {
-      const adminSession = getAdminSession();
-      if (adminSession?.inviteCode) {
-        return adminSession.inviteCode;
-      }
-      if (adminSession) {
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.settings.getInviteCode();
-            if (cppRes.data?.code) {
-              return cppRes.data.code;
-            }
-          } catch {
-            // ignore
-          }
-        }
-        const data = getMessDataById(adminSession.messId, currentMonth());
-        const code = (data?.mess as unknown as { invite_code?: string })?.invite_code;
-        if (code) return code;
-      }
-      const memberSession = getMemberSession();
-      if (memberSession?.code) {
-        return memberSession.code;
-      }
       if (cppApi.isAvailable()) {
         try {
           const cppRes = await cppApi.settings.getInviteCode();
           if (cppRes.data?.code) {
             return cppRes.data.code;
           }
+          if (cppApi.isProduction() && typeof navigator !== "undefined" && navigator.onLine) {
+            throw new Error(
+              cppRes.error || "The current invitation code could not be loaded from the server.",
+            );
+          }
         } catch {
-          // ignore
+          if (cppApi.isProduction() && typeof navigator !== "undefined" && navigator.onLine) {
+            throw new Error("The current invitation code could not be loaded from the server.");
+          }
         }
       }
+
+      if (adminSession) {
+        if (
+          cppApi.isProduction() &&
+          cppApi.getConfigStatus().isConfigured === false &&
+          (typeof navigator === "undefined" || navigator.onLine)
+        ) {
+          throw new Error(
+            cppApi.getConfigStatus().errorMessage ||
+              "Production invitation service is not configured.",
+          );
+        }
+        const data = getMessDataById(adminSession.messId, currentMonth());
+        const code = (data?.mess as unknown as { invite_code?: string })?.invite_code;
+        if (code) return code;
+        if (adminSession.inviteCode && (typeof navigator === "undefined" || !navigator.onLine)) {
+          return adminSession.inviteCode;
+        }
+        if (cppApi.isProduction()) {
+          throw new Error("The current invitation code is unavailable. Try again when online.");
+        }
+        return adminSession.inviteCode ?? null;
+      }
+
+      if (memberSession?.code) return memberSession.code;
+
+      if (isSupabaseConfigured()) {
+        const { data, error } = await supabase.rpc("mess_invite_code");
+        if (error) throw error;
+        return data;
+      }
+
       return null;
     },
   });
@@ -1209,7 +1228,8 @@ const storeDb = {
                   if (table === "mess_members") deleteMemberFromStore(messId, String(val));
                   else if (table === "mess_expenses") deleteExpenseFromStore(messId, String(val));
                   else if (table === "payments") deletePaymentFromStore(messId, String(val));
-                  else if (table === "mess_notifications") deleteNotificationFromStore(messId, String(val));
+                  else if (table === "mess_notifications")
+                    deleteNotificationFromStore(messId, String(val));
                 } catch {
                   // ignore
                 }
@@ -1268,7 +1288,8 @@ const storeDb = {
                     err.name === "TypeError"));
 
               if (!isOffline) {
-                const message = err instanceof Error ? err.message : `Failed to delete from ${table}`;
+                const message =
+                  err instanceof Error ? err.message : `Failed to delete from ${table}`;
                 return { data: null, error: { message } };
               }
             }
@@ -1344,32 +1365,63 @@ const storeDb = {
           try {
             const cppRes = await cppApi.settings.regenerateCode();
             if (cppRes.data?.code) {
+              setAdminSession({ ...admin, inviteCode: cppRes.data.code });
               return { data: cppRes.data.code, error: null };
             }
+            if (cppApi.isProduction()) {
+              return {
+                data: null,
+                error: {
+                  message:
+                    cppRes.error ||
+                    "The invitation code could not be changed on the server. Please try again.",
+                },
+              };
+            }
           } catch {
-            // ignore
+            if (cppApi.isProduction()) {
+              return {
+                data: null,
+                error: { message: "The invitation code could not be changed on the server." },
+              };
+            }
           }
         }
+        if (cppApi.isProduction()) {
+          return {
+            data: null,
+            error: { message: "The production invitation service is not configured." },
+          };
+        }
         const newCode = regenerateInviteCodeInStore(admin.messId);
+        setAdminSession({ ...admin, inviteCode: newCode });
         return { data: newCode, error: null };
       }
       if (fn === "mess_invite_code") {
-        if (admin.inviteCode) {
-          return { data: admin.inviteCode, error: null };
-        }
         if (cppApi.isAvailable()) {
           try {
             const cppRes = await cppApi.settings.getInviteCode();
             if (cppRes.data?.code) {
               return { data: cppRes.data.code, error: null };
             }
+            if (cppApi.isProduction()) {
+              return {
+                data: null,
+                error: { message: cppRes.error || "Could not load the current invitation code." },
+              };
+            }
           } catch {
-            // ignore
+            if (cppApi.isProduction()) {
+              return {
+                data: null,
+                error: { message: "Could not load the current invitation code." },
+              };
+            }
           }
         }
         const data = getMessDataById(admin.messId, currentMonth());
         const code = (data?.mess as AnyData)?.invite_code;
-        return { data: code || null, error: null };
+        return { data: code || admin.inviteCode || null, error: null };
       }
       if (fn === "mess_month_summary") {
         const data = getMessDataById(admin.messId, currentMonth());
