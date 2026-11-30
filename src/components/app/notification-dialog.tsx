@@ -266,7 +266,10 @@ export function MessageAdminDialog({
     const activeMessId = w.mess?.id || getAdminSession()?.messId || getMemberSession()?.messId;
     if (!activeMessId) throw new Error("Mess not found.");
     if (!w.own) {
-      throw new Error("You must be an active, verified member of this mess to send messages.");
+      throw new Error("You must be a member of this mess to send messages.");
+    }
+    if (w.own.status === "left") {
+      throw new Error("Members marked as Left cannot send messages to the admin.");
     }
     const senderName = w.own.name;
     const senderRoom = w.own.room ? ` (Room ${w.own.room})` : "";
@@ -444,15 +447,17 @@ export function MessageAdminDialog({
             />
           </div>
 
-          {!w.own && (
+          {(!w.own || w.own.status === "left") && (
             <p className="rounded-lg bg-amber-500/10 p-2.5 text-center text-xs font-medium text-amber-700 dark:text-amber-300">
-              Only verified members of this mess can send notices to the admin.
+              {w.own?.status === "left"
+                ? "Members marked as Left cannot send notices to the admin."
+                : "Please rejoin using your mess invite link to send notices to the admin."}
             </p>
           )}
 
           <Button
             type="submit"
-            disabled={save.isPending || !w.own}
+            disabled={save.isPending || !w.own || w.own.status === "left"}
             className="w-full gap-2 font-bold"
           >
             {save.isPending ? (

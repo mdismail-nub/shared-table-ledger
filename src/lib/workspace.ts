@@ -421,8 +421,9 @@ export function useWorkspace() {
   const rawNotifications = (data?.notifications ?? []) as NotificationItem[];
   const ledger = buildLedger(members, meals, payments, rate, shared);
 
+  const targetUserId = data?.userId || (!data?.isAdmin ? getMemberSession()?.memberId : null);
   const own = ledger.find((m) =>
-    data?.userId ? m.id === data.userId || m.user_id === data.userId : false,
+    targetUserId ? m.id === targetUserId || m.user_id === targetUserId : false,
   );
 
   const myMemberId = own?.id || (data?.userId && members.some((m) => m.id === data.userId) ? data.userId : undefined);

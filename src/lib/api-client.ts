@@ -223,10 +223,17 @@ export const cppApi = {
                 body: JSON.stringify(credentials),
             });
         },
-        async createGuestSession(data: { code: string; memberId?: string | undefined }) {
+        async createGuestSession(data: {
+            code: string;
+            memberId?: string | undefined;
+            name?: string | undefined;
+            phone?: string | undefined;
+            room?: string | undefined;
+        }) {
             return request<{
                 token: string;
                 mess_id: string;
+                member_id?: string | null;
                 role: string;
                 expires_at: number;
             }>("/api/auth/guest-session", {

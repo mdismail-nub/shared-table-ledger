@@ -2,6 +2,7 @@
 #include "../repositories/DatabaseManager.h"
 #include "../utils/Crypto.h"
 #include "../utils/DateUtils.h"
+#include "../validators/InputValidator.h"
 #include <chrono>
 
 namespace mess_manager {
@@ -121,12 +122,67 @@ std::optional<models::AuthSession> AuthService::loginAdmin(
 
 std::optional<models::GuestSession> AuthService::createGuestSession(
     const std::string &inviteCode,
-    const std::optional<std::string> &memberId
+    const std::optional<std::string> &memberId,
+    const std::optional<std::string> &name,
+    const std::optional<std::string> &phone,
+    const std::optional<std::string> &room
 ) {
     auto &db = repositories::DatabaseManager::instance();
     auto messOpt = db.getMessByInviteCode(inviteCode);
     if (!messOpt.has_value()) {
         return std::nullopt;
+    }
+
+    std::optional<std::string> resolvedMemberId = memberId;
+
+    if (resolvedMemberId.has_value() && !resolvedMemberId->empty()) {
+        auto existing = db.getMemberById(*resolvedMemberId);
+        if (!existing.has_value() || existing->messId != messOpt->id) {
+            // If memberId doesn't exist yet in this mess and name was provided, create it
+            if (name.has_value() && !name->empty()) {
+                resolvedMemberId = std::nullopt;
+            } else {
+                return std::nullopt;
+            }
+        }
+    }
+
+    if (!resolvedMemberId.has_value() && name.has_value() && !name->empty()) {
+        auto nameErr = validators::InputValidator::validateMemberName(*name);
+        if (nameErr.has_value()) {
+            return std::nullopt;
+        }
+
+        auto currentMembers = db.getMembersByMessId(messOpt->id);
+        static const char *tones[] = {"mint", "peach", "lime", "cyan"};
+        std::string assignedTone = tones[currentMembers.size() % 4];
+
+        models::Member newMem;
+        newMem.id = utils::Crypto::generateUuid();
+        newMem.messId = messOpt->id;
+        newMem.role = "member";
+        newMem.name = *name;
+        newMem.phone = phone.has_value() ? phone->substr(0, 30) : "";
+        newMem.room = (room.has_value() && !room->empty()) ? room->substr(0, 30) : "Unassigned";
+        newMem.joined = utils::DateUtils::getCurrentLocalDate();
+        newMem.status = "new";
+        newMem.tone = assignedTone;
+        newMem.createdAt = utils::DateUtils::getCurrentLocalDate();
+
+        if (db.addMember(newMem)) {
+            resolvedMemberId = newMem.id;
+
+            models::Notification n;
+            n.id = utils::Crypto::generateUuid();
+            n.messId = messOpt->id;
+            n.senderId = newMem.id;
+            n.recipientId = std::nullopt;
+            n.title = "New Member Joined";
+            n.message = newMem.name + " joined the mess via invite link.";
+            n.type = "notice";
+            n.createdAt = utils::DateUtils::getCurrentLocalDate();
+            db.addNotification(n);
+        }
     }
 
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -137,8 +193,8 @@ std::optional<models::GuestSession> AuthService::createGuestSession(
     session.id = utils::Crypto::generateUuid();
     session.token = "gst_" + utils::Crypto::generateSecureToken(24);
     session.messId = messOpt->id;
-    session.memberId = memberId;
-    session.role = memberId.has_value() ? "member" : "guest";
+    session.memberId = resolvedMemberId;
+    session.role = resolvedMemberId.has_value() ? "member" : "guest";
     session.expiresAt = now + (30 * 24 * 3600); // 30 days
     session.revoked = false;
     session.createdAt = utils::DateUtils::getCurrentLocalDate();

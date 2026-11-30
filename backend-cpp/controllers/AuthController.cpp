@@ -154,8 +154,20 @@ void AuthController::createGuestSession(
 
     std::string code = (*json)["code"].asString();
     std::optional<std::string> memberId;
-    if (json->isMember("memberId") && !(*json)["memberId"].isNull() && (*json)["memberId"].asString() != "new") {
+    if (json->isMember("memberId") && !(*json)["memberId"].isNull() && !(*json)["memberId"].asString().empty() && (*json)["memberId"].asString() != "new") {
         memberId = (*json)["memberId"].asString();
+    }
+    std::optional<std::string> name;
+    if (json->isMember("name") && !(*json)["name"].isNull() && !(*json)["name"].asString().empty()) {
+        name = (*json)["name"].asString();
+    }
+    std::optional<std::string> phone;
+    if (json->isMember("phone") && !(*json)["phone"].isNull()) {
+        phone = (*json)["phone"].asString();
+    }
+    std::optional<std::string> room;
+    if (json->isMember("room") && !(*json)["room"].isNull()) {
+        room = (*json)["room"].asString();
     }
 
     auto codeErr = validators::InputValidator::validateInviteCode(code);
@@ -177,7 +189,7 @@ void AuthController::createGuestSession(
         return;
     }
 
-    auto sessionOpt = g_authService->createGuestSession(code, memberId);
+    auto sessionOpt = g_authService->createGuestSession(code, memberId, name, phone, room);
     if (!sessionOpt.has_value()) {
         auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
             Json::Value v; v["error"] = "Invalid invitation code"; return v;

@@ -471,6 +471,7 @@ export function MembersPage() {
   };
 
   const activeCount = w.members.filter((m) => m.status !== "left").length;
+  const newJoinCount = w.members.filter((m) => m.status === "new").length;
 
   return (
     <>
@@ -479,6 +480,17 @@ export function MembersPage() {
         subtitle={`${activeCount} active housemates · ${w.mess?.name}`}
         actions={w.isAdmin ? <LiveDialog kind="member" /> : null}
       />
+      {w.isAdmin && newJoinCount > 0 && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-cyan/30 bg-cyan-soft/40 px-4 py-3 text-xs sm:text-sm">
+          <div className="flex items-center gap-2 font-medium text-foreground">
+            <CheckCircle className="h-4 w-4 text-primary shrink-0" />
+            <span>
+              {newJoinCount} {newJoinCount === 1 ? "member" : "members"} joined via invite link —
+              click <strong>Verify</strong> on their card to confirm as Active.
+            </span>
+          </div>
+        </div>
+      )}
       {w.isAdmin && (
         <div className="mb-5 rounded-2xl border border-primary/20 bg-primary/5 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -573,9 +585,22 @@ export function MembersPage() {
               </div>
               <p className="mt-3 sm:mt-4 text-[11px] sm:text-xs text-muted-foreground">
                 Joined {m.joined}
+                {m.phone ? ` · ${m.phone}` : ""}
               </p>
               {w.isAdmin && m.role !== "admin" && (
                 <div className="mt-3 sm:mt-4 flex items-center gap-2 min-w-0">
+                  {m.status === "new" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={save.isPending || deletingId === m.id}
+                      onClick={() => save.mutate({ id: m.id, status: "active" })}
+                      className="h-9 sm:h-10 gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700 shrink-0"
+                    >
+                      <CheckCircle className="h-3.5 w-3.5" />
+                      Verify
+                    </Button>
+                  )}
                   <select
                     aria-label={`Status for ${m.name}`}
                     value={m.status}

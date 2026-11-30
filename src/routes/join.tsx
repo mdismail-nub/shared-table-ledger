@@ -460,8 +460,9 @@ function JoinMessPage() {
 
       let memberIdToUse = "";
       let memberNameToUse = "";
+      const isNewMember = selectedMemberId === "new";
 
-      if (selectedMemberId !== "new") {
+      if (!isNewMember) {
         // Linked to existing member
         const found = currentRecord.members.find((m) => m.id === selectedMemberId);
         if (found) {
@@ -470,45 +471,11 @@ function JoinMessPage() {
         }
       }
 
-      if (!memberIdToUse) {
-        // Adding a new member
+      if (!memberIdToUse && isNewMember) {
         const cleanName = memberName.trim();
         if (!cleanName) {
           throw new Error("Please enter your name to join.");
         }
-
-        const newMemId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const tonePalette = ["mint", "peach", "lime", "cyan"] as const;
-        const assignedTone =
-          tonePalette[currentRecord.members.length % tonePalette.length] || "mint";
-
-        const newMem: Member = {
-          id: newMemId,
-          user_id: null,
-          role: "member",
-          name: cleanName,
-          phone: phone.trim(),
-          room: room.trim() || "Unassigned",
-          joined: new Date().toISOString().slice(0, 10),
-          status: "active",
-          tone: assignedTone,
-        };
-
-        currentRecord.members.push(newMem);
-
-        // Add notice to mess notifications
-        currentRecord.notifications.unshift({
-          id: `ntf_${Date.now()}`,
-          mess_id: inviteData.id,
-          sender_id: newMemId,
-          recipient_id: null,
-          title: "New Member Joined 🎉",
-          message: `${cleanName} joined the mess.`,
-          type: "notice",
-          created_at: new Date().toISOString(),
-        });
-
-        memberIdToUse = newMemId;
         memberNameToUse = cleanName;
       }
 
@@ -518,12 +485,24 @@ function JoinMessPage() {
       // 1. Try C++ Drogon REST Backend (when available)
       if (cppApi.isAvailable()) {
         try {
-          const cppSession = await cppApi.auth.createGuestSession({
-            code: inviteData.code,
-            memberId: memberIdToUse,
-          });
+          const cppSession = await cppApi.auth.createGuestSession(
+            isNewMember
+              ? {
+                  code: inviteData.code,
+                  name: memberNameToUse,
+                  phone: phone.trim(),
+                  room: room.trim() || "Unassigned",
+                }
+              : {
+                  code: inviteData.code,
+                  memberId: memberIdToUse,
+                },
+          );
           if (cppSession.data?.token) {
             guestToken = cppSession.data.token;
+            if (cppSession.data.member_id) {
+              memberIdToUse = cppSession.data.member_id;
+            }
           } else if (config.isProduction) {
             toast.error(cppSession.error || "Failed to create session on C++ backend.");
             setBusy(false);
@@ -536,6 +515,44 @@ function JoinMessPage() {
             return;
           }
         }
+      }
+
+      if (isNewMember) {
+        const newMemId =
+          memberIdToUse || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const tonePalette = ["mint", "peach", "lime", "cyan"] as const;
+        const assignedTone =
+          tonePalette[currentRecord.members.length % tonePalette.length] || "mint";
+
+        const newMem: Member = {
+          id: newMemId,
+          user_id: null,
+          role: "member",
+          name: memberNameToUse,
+          phone: phone.trim(),
+          room: room.trim() || "Unassigned",
+          joined: new Date().toISOString().slice(0, 10),
+          status: "new",
+          tone: assignedTone,
+        };
+
+        if (!currentRecord.members.some((m) => m.id === newMemId)) {
+          currentRecord.members.push(newMem);
+        }
+
+        // Add notice to local mess notifications
+        currentRecord.notifications.unshift({
+          id: `ntf_${Date.now()}`,
+          mess_id: inviteData.id,
+          sender_id: newMemId,
+          recipient_id: null,
+          title: "New Member Joined 🎉",
+          message: `${memberNameToUse} joined the mess via invite link.`,
+          type: "notice",
+          created_at: new Date().toISOString(),
+        });
+
+        memberIdToUse = newMemId;
       }
 
       if (!guestToken) {

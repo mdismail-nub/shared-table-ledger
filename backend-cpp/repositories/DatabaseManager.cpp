@@ -872,7 +872,7 @@ std::vector<models::Notification> DatabaseManager::getNotifications(
         if (memberId.has_value() && !memberId->empty()) {
             res = PgClient::instance().execParams(
                 "SELECT id, mess_id, sender_id, recipient_id, title, message, type, created_at "
-                "FROM mess_notifications WHERE mess_id = $1 AND (recipient_id = $2 OR recipient_id IS NULL) "
+                "FROM mess_notifications WHERE mess_id = $1 AND (recipient_id = $2 OR sender_id = $2 OR recipient_id IS NULL) "
                 "ORDER BY created_at DESC",
                 {messId, *memberId}
             );
@@ -912,7 +912,7 @@ std::vector<models::Notification> DatabaseManager::getNotifications(
     std::vector<models::Notification> res;
     for (const auto &n : notifications_) {
         if (n.messId != messId) continue;
-        if (isAdmin || !n.recipientId.has_value() || (memberId.has_value() && n.recipientId == memberId)) {
+        if (isAdmin || !n.recipientId.has_value() || (memberId.has_value() && (n.recipientId == memberId || n.senderId == memberId))) {
             res.push_back(n);
         }
     }

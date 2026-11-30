@@ -30,9 +30,13 @@ public:
     );
 
     // Creates an expiring, scoped guest session from a valid 6-digit invitation code
+    // If memberId is omitted and name is provided, registers a new member in the mess.
     std::optional<models::GuestSession> createGuestSession(
         const std::string &inviteCode,
-        const std::optional<std::string> &memberId
+        const std::optional<std::string> &memberId,
+        const std::optional<std::string> &name = std::nullopt,
+        const std::optional<std::string> &phone = std::nullopt,
+        const std::optional<std::string> &room = std::nullopt
     );
 
     // Verifies an auth token (either a signed JWT or a guest session token)
