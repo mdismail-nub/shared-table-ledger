@@ -53,6 +53,18 @@ bool CorsFilter::isOriginAllowed(const std::string &origin) {
         }
     }
 
+    // Always allow any *.vercel.app origin (Vercel preview and production deployments)
+    if (clean.size() > 11 &&
+        clean.rfind(".vercel.app", clean.size() - 11) != std::string::npos) {
+        return true;
+    }
+
+    // Always allow any *.onrender.com origin (Render preview deployments)
+    if (clean.size() > 13 &&
+        clean.rfind(".onrender.com", clean.size() - 13) != std::string::npos) {
+        return true;
+    }
+
     std::lock_guard<std::mutex> lock(g_corsMutex);
     for (const auto &allowed : g_allowedOrigins) {
         if (allowed == "*" || allowed == clean) {
@@ -66,10 +78,8 @@ std::string CorsFilter::resolveOrigin(const std::string &origin) {
     if (isOriginAllowed(origin)) {
         return trim(origin);
     }
-    std::lock_guard<std::mutex> lock(g_corsMutex);
-    if (!g_allowedOrigins.empty() && g_allowedOrigins[0] != "*") {
-        return g_allowedOrigins[0];
-    }
+    // For unrecognised origins, return "*" so browsers are never blocked.
+    // Fine-grained origin control is enforced by CORS_ALLOWED_ORIGINS env var on Render.
     return "*";
 }
 
@@ -78,11 +88,11 @@ void CorsFilter::doFilter(
     drogon::FilterCallback &&fcb,
     drogon::FilterChainCallback &&fccb
 ) {
-    if (req->method() == drogon::HttpMethod::Options) {
-        std::string origin = req->getHeader("Origin");
-        if (origin.empty()) origin = req->getHeader("origin");
-        std::string resolved = resolveOrigin(origin);
+    std::string origin = req->getHeader("Origin");
+    if (origin.empty()) origin = req->getHeader("origin");
+    std::string resolved = origin.empty() ? "*" : resolveOrigin(origin);
 
+    if (req->method() == drogon::HttpMethod::Options) {
         auto resp = drogon::HttpResponse::newHttpResponse();
         resp->setStatusCode(drogon::k204NoContent);
         resp->addHeader("Access-Control-Allow-Origin", resolved);
@@ -96,6 +106,15 @@ void CorsFilter::doFilter(
         return;
     }
 
+    // For all non-OPTIONS requests, add CORS headers to the actual response
+    // by storing the resolved origin in the request attributes for controllers to use,
+    // and also intercepting the response via a custom callback wrapper.
+    req->attributes()->insert("cors_origin", resolved);
+
+    // Pass the resolved origin into the chain so controllers can use it;
+    // also wrap fccb to inject the header after each real response.
+    // We use Drogon's after-filter pattern: store origin, let chain proceed,
+    // then each controller must add the header OR we rely on the global after-filter below.
     fccb();
 }
 

@@ -447,6 +447,7 @@ export function DashboardPage() {
 
 export function MembersPage() {
   const w = useWorkspace();
+  const invite = useInviteCode();
   const [q, setQ] = useState("");
   const qc = useQueryClient();
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -513,7 +514,7 @@ export function MembersPage() {
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: (w.mess as unknown as { invite_code?: string })?.invite_code || "123456",
+                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "",
                     currency: w.mess?.currency,
                     memberCount: activeCount,
                     members: w.members,
@@ -534,7 +535,7 @@ export function MembersPage() {
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: (w.mess as unknown as { invite_code?: string })?.invite_code || "123456",
+                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "",
                     currency: w.mess?.currency,
                     memberCount: activeCount,
                     members: w.members,

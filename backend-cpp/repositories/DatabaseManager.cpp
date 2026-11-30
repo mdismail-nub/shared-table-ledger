@@ -327,8 +327,8 @@ std::optional<models::Mess> DatabaseManager::getMessById(const std::string &id) 
 std::optional<models::Mess> DatabaseManager::getMessByInviteCode(const std::string &code) {
     if (isPostgresConnected()) {
         auto res = PgClient::instance().execParams(
-            "SELECT id, owner_id, name, address, manager, start_day, currency, invite_code, show_invite_to_members, created_at "
-            "FROM messes WHERE invite_code = $1 LIMIT 1",
+            "SELECT id, owner_id, name, address, manager, start_day, currency, TRIM(invite_code) AS invite_code, show_invite_to_members, created_at "
+            "FROM messes WHERE TRIM(invite_code) = TRIM($1) LIMIT 1",
             {code}
         );
         if (res.ok() && !res.empty()) {
@@ -974,7 +974,7 @@ bool DatabaseManager::createGuestSession(models::GuestSession session) {
     if (isPostgresConnected()) {
         auto res = PgClient::instance().execParams(
             "INSERT INTO mess_guest_sessions (id, token, mess_id, member_id, role, expires_at) "
-            "VALUES ($1, $2, $3, $4, $5, $6)",
+            "VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision))",
             {
                 session.id,
                 session.token,
@@ -984,6 +984,9 @@ bool DatabaseManager::createGuestSession(models::GuestSession session) {
                 std::to_string(session.expiresAt)
             }
         );
+        if (!res.ok()) {
+            std::cerr << "[Database] createGuestSession error: " << res.error() << "\n";
+        }
         return res.ok();
     }
 
@@ -996,7 +999,7 @@ bool DatabaseManager::createGuestSession(models::GuestSession session) {
 std::optional<models::GuestSession> DatabaseManager::getGuestSession(const std::string &token) {
     if (isPostgresConnected()) {
         auto res = PgClient::instance().execParams(
-            "SELECT id, token, mess_id, member_id, role, expires_at, revoked, created_at "
+            "SELECT id, token, mess_id, member_id, role, EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_epoch, revoked, created_at "
             "FROM mess_guest_sessions WHERE token = $1 AND revoked = FALSE AND expires_at > NOW() LIMIT 1",
             {token}
         );
@@ -1008,7 +1011,12 @@ std::optional<models::GuestSession> DatabaseManager::getGuestSession(const std::
             s.messId = row.get("mess_id");
             s.memberId = row.isNull("member_id") ? std::nullopt : std::make_optional(row.get("member_id"));
             s.role = row.get("role", "guest");
-            s.expiresAt = static_cast<int64_t>(row.getInt("expires_at", 0));
+            try {
+                std::string expStr = row.get("expires_at_epoch", "0");
+                s.expiresAt = expStr.empty() ? 0 : std::stoll(expStr);
+            } catch (...) {
+                s.expiresAt = 0;
+            }
             s.revoked = row.getBool("revoked", false);
             s.createdAt = row.get("created_at");
             return s;

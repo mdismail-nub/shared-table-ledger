@@ -136,7 +136,7 @@ async function request<T>(
     try {
         const url = `${config.url}${endpoint}`;
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000); // 6s timeout for cloud latencies
+        const timeoutId = setTimeout(() => controller.abort(), 25000); // 25s timeout to handle Render cold starts
 
         const response = await fetch(url, {
             ...options,

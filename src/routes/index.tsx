@@ -380,22 +380,56 @@ function Welcome() {
 
         let currentMess = messInfo;
         if (!currentMess) {
-          try {
-            const sRes = await lookupMessByCodeFn({ data: { code: cleanCode } });
-            if (sRes) {
-              currentMess = {
-                id: sRes.id,
-                name: sRes.name,
-                manager: sRes.manager,
-                address: sRes.address,
-                currency: sRes.currency,
-                meal_categories: sRes.meal_categories,
-                household_categories: sRes.household_categories,
-                members: sRes.members.map((m) => ({ id: m.id, name: m.name })),
-              };
+          if (cppApi.isAvailable()) {
+            try {
+              const cppRes = await cppApi.workspace.previewMess(cleanCode);
+              if (cppRes.data && !cppRes.error) {
+                const preview = cppRes.data;
+                currentMess = {
+                  id: preview.id,
+                  name: preview.name,
+                  manager: preview.manager,
+                  address: preview.address,
+                  currency: preview.currency,
+                  meal_categories: (preview as unknown as MessLookupResult).meal_categories || [
+                    "Rice", "Vegetables", "Fish & meat", "Eggs", "Cooking oil", "Spices", "Other food"
+                  ],
+                  household_categories: (preview as unknown as MessLookupResult).household_categories || [
+                    "Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"
+                  ],
+                  members: (preview.members || []).map((m) => ({
+                    id: m.id,
+                    name: m.name,
+                    room: m.room,
+                    tone: m.tone,
+                    role: m.role,
+                    status: m.status,
+                  })),
+                };
+              }
+            } catch {
+              // ignore and try fallback
             }
-          } catch {
-            // ignore
+          }
+
+          if (!currentMess) {
+            try {
+              const sRes = await lookupMessByCodeFn({ data: { code: cleanCode } });
+              if (sRes) {
+                currentMess = {
+                  id: sRes.id,
+                  name: sRes.name,
+                  manager: sRes.manager,
+                  address: sRes.address,
+                  currency: sRes.currency,
+                  meal_categories: sRes.meal_categories,
+                  household_categories: sRes.household_categories,
+                  members: sRes.members.map((m) => ({ id: m.id, name: m.name })),
+                };
+              }
+            } catch {
+              // ignore
+            }
           }
 
           if (!currentMess) {
@@ -414,33 +448,41 @@ function Welcome() {
             }
           }
 
-
           if (!currentMess) {
             throw new Error("Invalid 6-digit invitation code. Please check with your mess admin.");
           }
         }
 
         const selectedMember = currentMess.members?.find((m) => m.id === selectedMemberId);
+        let guestToken: string | undefined;
+        let resolvedMemberId = selectedMember ? selectedMember.id : null;
+
+        // Create guest session on C++ Drogon backend if available
+        if (cppApi.isAvailable()) {
+          try {
+            const guestRes = await cppApi.auth.createGuestSession({
+              code: cleanCode,
+              ...(selectedMember ? { memberId: selectedMember.id } : {}),
+            });
+            if (guestRes.data?.token) {
+              guestToken = guestRes.data.token;
+              if (guestRes.data.member_id) {
+                resolvedMemberId = guestRes.data.member_id;
+              }
+            }
+          } catch {
+            // Ignore if guest session creation fails
+          }
+        }
 
         setMemberSession({
           code: cleanCode,
           messId: currentMess.id,
           messName: currentMess.name,
-          memberId: selectedMember ? selectedMember.id : null,
+          memberId: resolvedMemberId,
           memberName: selectedMember ? selectedMember.name : "Guest Member",
+          token: guestToken,
         });
-
-        // Create guest session on C++ Drogon backend if available
-        if (cppApi.isAvailable()) {
-          try {
-            await cppApi.auth.createGuestSession({
-              code: cleanCode,
-              ...(selectedMember ? { memberId: selectedMember.id } : {}),
-            });
-          } catch {
-            // Ignore if guest session creation fails
-          }
-        }
 
         sessionStorage.removeItem("mm_pending_invite");
         await qc.invalidateQueries();
