@@ -323,6 +323,20 @@ export const cppApi = {
                 body: JSON.stringify(expense),
             });
         },
+        async update(id: string, expense: {
+            date?: string;
+            type?: "meal" | "household";
+            category?: string;
+            description?: string;
+            amount?: number;
+            member_id?: string | null;
+            method?: string;
+        }) {
+            return request<{ success: boolean; id: string }>(`/api/expenses/${id}`, {
+                method: "PUT",
+                body: JSON.stringify(expense),
+            });
+        },
         async delete(id: string) {
             return request<{ success: boolean }>(`/api/expenses/${id}`, {
                 method: "DELETE",

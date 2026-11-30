@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Avatar, Money, PageIntro, StatCard, EmptyState, StatusBadge } from "./ui";
-import { LiveDialog } from "./live-dialog";
+import { LiveDialog, EditExpenseDialog } from "./live-dialog";
 import { ChartEmpty, ChartTip, axis, shortTaka } from "./charts";
 import {
   AlertDialog,
@@ -43,7 +43,7 @@ import {
   MessageSquare,
 } from "lucide-react";
 import { toast } from "sonner";
-import { exportLedger } from "@/lib/export";
+import { ExportDialog } from "@/components/app/export-dialog";
 import { SendNotificationDialog, MessageAdminDialog } from "./notification-dialog";
 import { createMessInviteLink } from "@/lib/invite";
 import { usePwa } from "@/lib/pwa";
@@ -816,16 +816,19 @@ export function MealsPage() {
             (m) => w.isAdmin || (w.userId ? m.id === w.userId || m.user_id === w.userId : true),
           )
           .map((m) => (
-            <div key={m.id} className="mb-4">
+              <div key={m.id} className="mb-4">
               <div className="mb-2 flex justify-between text-sm">
                 <span>{m.name}</span>
                 <b>{m.meals} meals</b>
               </div>
-              <progress
-                value={m.meals}
-                max={Math.max(1, ...w.ledger.map((l: { meals: number }) => l.meals))}
-                className="h-2 w-full accent-primary"
-              />
+              <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+                <div
+                  className="h-full rounded-full bg-primary transition-all"
+                  style={{
+                    width: `${(m.meals / Math.max(1, ...w.ledger.map((l: { meals: number }) => l.meals))) * 100}%`,
+                  }}
+                />
+              </div>
             </div>
           ))}
       </section>
@@ -1012,13 +1015,16 @@ export function ExpensesPage() {
                   <Money value={Number(e.amount)} />
                 </b>
                 {w.isAdmin && (
-                  <ConfirmDeleteDialog
-                    title="Remove Expense Record?"
-                    description="This will permanently delete this expense. The meal rate or household bill share will recalculate immediately."
-                    triggerLabel="Delete expense"
-                    disabled={save.isPending}
-                    onConfirm={() => save.mutate(e.id)}
-                  />
+                  <div className="flex items-center gap-1 shrink-0">
+                    <EditExpenseDialog expense={e} />
+                    <ConfirmDeleteDialog
+                      title="Remove Expense Record?"
+                      description="This will permanently delete this expense. The meal rate or household bill share will recalculate immediately."
+                      triggerLabel="Delete expense"
+                      disabled={save.isPending}
+                      onConfirm={() => save.mutate(e.id)}
+                    />
+                  </div>
                 )}
               </li>
             ),
@@ -1048,10 +1054,7 @@ export function AccountsPage() {
         title={w.isAdmin ? "Monthly accounts" : "My account"}
         subtitle={monthLabel(w.month)}
         actions={
-          <Button variant="outline" onClick={() => exportLedger(rows, w.month)}>
-            <Download />
-            Statement
-          </Button>
+          <ExportDialog rows={rows} month={w.month} label="Statement" />
         }
       />
 
@@ -1096,10 +1099,14 @@ export function AccountsPage() {
                 ["Shared bills", `৳${m.shared.toFixed(2)}`],
                 ["Total charges", `৳${m.due.toFixed(2)}`],
                 ["Paid", `৳${m.deposits.toFixed(2)}`],
-              ].map(([k, v]) => (
+              ].map(([k, v], i, arr) => (
                 <div
                   key={k}
-                  className="flex justify-between border-b pb-1.5 sm:pb-2 text-xs sm:text-sm"
+                  className={`flex justify-between text-xs sm:text-sm ${
+                    i < arr.length - 1
+                      ? "border-b pb-1.5 sm:pb-2"
+                      : "pt-1 font-semibold text-foreground"
+                  }`}
                 >
                   <dt className="text-muted-foreground">{k}</dt>
                   <dd className="font-semibold">{v}</dd>
@@ -1133,19 +1140,16 @@ export function ReportsPage() {
         title="Reports"
         subtitle={monthLabel(w.month)}
         actions={
-          <Button
-            variant="outline"
-            onClick={() => {
-              const filtered = w.ledger.filter((m) =>
-                w.userId ? m.id === w.userId || m.user_id === w.userId : true,
-              );
-              const target = w.isAdmin ? w.ledger : filtered.length ? filtered : w.ledger;
-              exportLedger(target, w.month);
-            }}
-          >
-            <Download />
-            Export CSV
-          </Button>
+          <ExportDialog
+              rows={(() => {
+                const filtered = w.ledger.filter((m) =>
+                  w.userId ? m.id === w.userId || m.user_id === w.userId : true,
+                );
+                return w.isAdmin ? w.ledger : filtered.length ? filtered : w.ledger;
+              })()}
+              month={w.month}
+              label="Export"
+            />
         }
       />
       <SpendingChart />
@@ -1159,11 +1163,14 @@ export function ReportsPage() {
                 <Money value={value} />
               </b>
             </div>
-            <progress
-              value={value}
-              max={Math.max(1, ...categories.map((c) => c[1]))}
-              className="h-2 w-full accent-primary"
-            />
+            <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+              <div
+                className="h-full rounded-full bg-primary transition-all"
+                style={{
+                  width: `${(value / Math.max(1, ...categories.map((c) => c[1]))) * 100}%`,
+                }}
+              />
+            </div>
           </div>
         ))}
         {!categories.length && <ChartEmpty />}

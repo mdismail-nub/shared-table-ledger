@@ -979,6 +979,20 @@ export function addExpenseToStore(messId: string, expense: Partial<Expense>): Ex
   return newExpense;
 }
 
+export function updateExpenseInStore(messId: string, expenseId: string, updates: Partial<Expense>): Expense | null {
+  const record = ensureStoredMess(messId);
+  const idx = record.expenses.findIndex((e) => e.id === expenseId);
+  if (idx < 0) return null;
+  const updated: Expense = {
+    ...record.expenses[idx],
+    ...updates,
+    amount: updates.amount !== undefined ? Number(updates.amount) : record.expenses[idx].amount,
+  };
+  record.expenses[idx] = updated;
+  saveStoredMess(messId, record);
+  return updated;
+}
+
 export function deleteExpenseFromStore(messId: string, expenseId: string) {
   const record = ensureStoredMess(messId);
   record.expenses = record.expenses.filter((e) => e.id !== expenseId);

@@ -45,6 +45,17 @@ public:
         const std::optional<std::string> &memberId,
         const std::string &method
     );
+    static std::pair<bool, std::string> updateExpense(
+        const std::string &messId,
+        const std::string &expenseId,
+        const std::string &date,
+        const std::string &type,
+        const std::string &category,
+        const std::string &description,
+        double amount,
+        const std::optional<std::string> &memberId,
+        const std::string &method
+    );
     static bool deleteExpense(const std::string &expenseId);
 };
 

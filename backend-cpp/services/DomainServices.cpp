@@ -108,6 +108,41 @@ std::pair<bool, std::string> ExpenseService::addExpense(
     return {ok, e.id};
 }
 
+std::pair<bool, std::string> ExpenseService::updateExpense(
+    const std::string &messId,
+    const std::string &expenseId,
+    const std::string &date,
+    const std::string &type,
+    const std::string &category,
+    const std::string &description,
+    double amount,
+    const std::optional<std::string> &memberId,
+    const std::string &method
+) {
+    auto amountErr = validators::InputValidator::validateAmount(amount);
+    if (amountErr.has_value()) return {false, *amountErr};
+
+    auto typeErr = validators::InputValidator::validateExpenseType(type);
+    if (typeErr.has_value()) return {false, *typeErr};
+
+    if (expenseId.empty()) return {false, "Expense ID is required"};
+
+    models::Expense e;
+    e.id = expenseId;
+    e.messId = messId;
+    e.date = date.empty() ? utils::DateUtils::getCurrentLocalDate() : date;
+    e.type = type;
+    e.category = category.substr(0, 60);
+    e.description = description.substr(0, 300);
+    e.amount = amount;
+    e.memberId = memberId;
+    e.method = method.empty() ? "Cash" : method;
+
+    bool ok = repositories::DatabaseManager::instance().updateExpense(e);
+    if (!ok) return {false, "Expense not found or update failed"};
+    return {true, e.id};
+}
+
 bool ExpenseService::deleteExpense(const std::string &expenseId) {
     return repositories::DatabaseManager::instance().deleteExpense(expenseId);
 }

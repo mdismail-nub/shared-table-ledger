@@ -715,6 +715,43 @@ bool DatabaseManager::addExpense(models::Expense expense) {
     return true;
 }
 
+bool DatabaseManager::updateExpense(const models::Expense &expense) {
+    if (isPostgresConnected()) {
+        auto res = PgClient::instance().execParams(
+            "UPDATE mess_expenses SET date = $1, type = $2, category = $3, description = $4, "
+            "amount = $5, member_id = $6, method = $7 WHERE id = $8 AND mess_id = $9",
+            {
+                expense.date,
+                expense.type,
+                expense.category,
+                expense.description,
+                std::to_string(expense.amount),
+                expense.memberId.value_or("__NULL__"),
+                expense.method,
+                expense.id,
+                expense.messId
+            }
+        );
+        return res.ok();
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto &e : expenses_) {
+        if (e.id == expense.id) {
+            e.date = expense.date;
+            e.type = expense.type;
+            e.category = expense.category;
+            e.description = expense.description;
+            e.amount = expense.amount;
+            e.memberId = expense.memberId;
+            e.method = expense.method;
+            saveLocalStore();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool DatabaseManager::deleteExpense(const std::string &expenseId) {
     if (isPostgresConnected()) {
         auto res = PgClient::instance().execParams(

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Plus, Loader2 } from "lucide-react";
+import { Plus, Loader2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -272,6 +272,234 @@ export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" })
             {save.isPending && <Loader2 className="animate-spin" />}
             Save
           </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function EditExpenseDialog({
+  expense,
+  trigger,
+}: {
+  expense: {
+    id: string;
+    date: string;
+    type: string;
+    category: string;
+    description?: string;
+    amount: number | string;
+    method: string;
+  };
+  trigger?: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [type, setType] = useState<"meal" | "household">(
+    expense.type === "household" ? "household" : "meal",
+  );
+  const [category, setCategory] = useState(expense.category);
+  const [date, setDate] = useState(expense.date);
+  const [amount, setAmount] = useState(String(expense.amount));
+  const [description, setDescription] = useState(expense.description || "");
+  const [method, setMethod] = useState(expense.method || "Cash");
+  const w = useWorkspace();
+
+  const handleOpenChange = (isOpen: boolean) => {
+    setOpen(isOpen);
+    if (isOpen) {
+      setType(expense.type === "household" ? "household" : "meal");
+      setCategory(expense.category);
+      setDate(expense.date);
+      setAmount(String(expense.amount));
+      setDescription(expense.description || "");
+      setMethod(expense.method || "Cash");
+    }
+  };
+
+  const save = useSave(async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numAmount = Number(amount);
+    if (!date) throw new Error("Please select a valid date.");
+    if (!category) throw new Error("Please select an expense category.");
+    if (isNaN(numAmount) || numAmount <= 0 || numAmount >= 10000000) {
+      throw new Error("Please enter a valid amount between ৳0.01 and ৳9,999,999.");
+    }
+    const res = await db
+      .from("mess_expenses")
+      .update({
+        date,
+        type,
+        category: category.slice(0, 60),
+        description: description.slice(0, 300),
+        amount: numAmount,
+        method: method || "Cash",
+      })
+      .eq("id", expense.id);
+
+    if (res && (res as { error?: { message?: string } }).error) {
+      throw new Error((res as { error: { message: string } }).error.message);
+    }
+    setOpen(false);
+  }, "Expense updated");
+
+  if (!w.isAdmin) return null;
+
+  const selectClass =
+    "mt-2 h-11 w-full rounded-xl border bg-card px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary";
+
+  const defaultMealCats = [
+    "Rice",
+    "Vegetables",
+    "Fish & meat",
+    "Eggs",
+    "Cooking oil",
+    "Spices",
+    "Other food",
+  ];
+  const defaultHouseCats = ["Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"];
+  const availableCategories = (
+    type === "meal" ? w.mess?.meal_categories : w.mess?.household_categories
+  )?.length
+    ? type === "meal"
+      ? w.mess?.meal_categories
+      : w.mess?.household_categories
+    : type === "meal"
+      ? defaultMealCats
+      : defaultHouseCats;
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogTrigger asChild>
+        {trigger || (
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Edit expense"
+            title="Edit expense"
+          >
+            <Pencil className="h-4 w-4 text-muted-foreground hover:text-foreground" />
+          </Button>
+        )}
+      </DialogTrigger>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Edit Expense</DialogTitle>
+        </DialogHeader>
+        <form onSubmit={save.mutate} className="space-y-4 pt-2">
+          <div>
+            <Label htmlFor="edit-date">Date</Label>
+            <Input
+              id="edit-date"
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
+              className="mt-2"
+            />
+          </div>
+
+          <div>
+            <Label htmlFor="edit-type">Expense Type</Label>
+            <select
+              id="edit-type"
+              value={type}
+              onChange={(e) => {
+                const newType = e.target.value as "meal" | "household";
+                setType(newType);
+                const cats =
+                  newType === "meal"
+                    ? w.mess?.meal_categories?.length
+                      ? w.mess.meal_categories
+                      : defaultMealCats
+                    : w.mess?.household_categories?.length
+                      ? w.mess.household_categories
+                      : defaultHouseCats;
+                if (cats && cats.length > 0 && !cats.includes(category)) {
+                  setCategory(cats[0]);
+                }
+              }}
+              className={selectClass}
+            >
+              <option value="meal">Meal / Food Bazar</option>
+              <option value="household">Household Bill / Utility</option>
+            </select>
+          </div>
+
+          <div>
+            <Label htmlFor="edit-category">Category</Label>
+            <select
+              id="edit-category"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              required
+              className={selectClass}
+            >
+              {availableCategories?.map((c: string) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <Label htmlFor="edit-description">Description (optional)</Label>
+            <Input
+              id="edit-description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              maxLength={300}
+              placeholder="e.g. Weekly chicken and spices"
+              className="mt-2"
+            />
+          </div>
+
+          <div>
+            <Label htmlFor="edit-amount">Amount (৳)</Label>
+            <Input
+              id="edit-amount"
+              type="number"
+              min="0.01"
+              max="9999999.99"
+              step="0.01"
+              required
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder="0.00"
+              className="mt-2"
+            />
+          </div>
+
+          <div>
+            <Label htmlFor="edit-method">Payment Method</Label>
+            <select
+              id="edit-method"
+              value={method}
+              onChange={(e) => setMethod(e.target.value)}
+              className={selectClass}
+            >
+              {["Cash", "bKash", "Nagad", "Rocket", "Bank transfer"].map((x) => (
+                <option key={x} value={x}>
+                  {x}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setOpen(false)}
+              disabled={save.isPending}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={save.isPending}>
+              {save.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Save Changes
+            </Button>
+          </div>
         </form>
       </DialogContent>
     </Dialog>

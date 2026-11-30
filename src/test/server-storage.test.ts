@@ -116,4 +116,55 @@ describe("Server storage and 6-digit code member joining", () => {
     });
     expect(workspaceAfterDelete?.members.some((m) => m.id === "mem_shakib_99")).toBe(false);
   });
+
+  it("allows admin to insert and update an expense record", async () => {
+    const created = await serverCreateMess({
+      name: "Chittagong Mess",
+      manager: "Tanvir",
+    });
+
+    const expId = `exp_test_${Date.now()}`;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const initialExpense = {
+      id: expId,
+      date: todayStr,
+      type: "meal" as const,
+      category: "Rice",
+      description: "25kg Rice",
+      amount: 1500,
+      member_id: null,
+      method: "Cash",
+      created_at: new Date().toISOString(),
+    };
+
+    serverSaveRecord({
+      messId: created.id,
+      table: "mess_expenses",
+      action: "insert",
+      payload: initialExpense,
+    });
+
+    const month = todayStr.slice(0, 7);
+    let ws = await serverGetWorkspace({ messId: created.id, month });
+    expect(ws?.expenses.find((e) => e.id === expId)?.amount).toBe(1500);
+
+    // Admin made a mistake (actual price was 1850 and type changed)
+    serverSaveRecord({
+      messId: created.id,
+      table: "mess_expenses",
+      action: "update",
+      col: "id",
+      val: expId,
+      payload: {
+        amount: 1850,
+        description: "25kg Rice + Nazirshail",
+      },
+    });
+
+    ws = await serverGetWorkspace({ messId: created.id, month });
+    const updated = ws?.expenses.find((e) => e.id === expId);
+    expect(updated).toBeDefined();
+    expect(updated?.amount).toBe(1850);
+    expect(updated?.description).toBe("25kg Rice + Nazirshail");
+  });
 });

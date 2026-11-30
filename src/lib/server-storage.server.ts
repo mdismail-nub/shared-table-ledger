@@ -703,6 +703,14 @@ export function serverSaveRecord(params: {
   } else if (params.table === "mess_expenses") {
     if (params.action === "insert") {
       record.expenses.unshift(params.payload as Expense);
+    } else if (params.action === "update" && params.col === "id") {
+      const idx = record.expenses.findIndex((e) => e.id === params.val);
+      if (idx >= 0) {
+        record.expenses[idx] = {
+          ...record.expenses[idx],
+          ...(params.payload as Partial<Expense>),
+        };
+      }
     } else if (params.action === "delete" && params.col === "id") {
       record.expenses = record.expenses.filter((e) => e.id !== params.val);
     }

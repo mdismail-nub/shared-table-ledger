@@ -53,6 +53,7 @@ public:
     // --- Expense Operations ---
     std::vector<models::Expense> getExpenses(const std::string &messId, const std::string &startDate, const std::string &endDate);
     bool addExpense(models::Expense expense);
+    bool updateExpense(const models::Expense &expense);
     bool deleteExpense(const std::string &expenseId);
 
     // --- Payment Operations ---

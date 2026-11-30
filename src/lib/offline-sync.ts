@@ -111,6 +111,9 @@ export async function executePendingSync(
             } else if (item.table === "messes") {
               const res = await cppApi.settings.update(item.payload as any);
               if (res.error) cppError = res.error;
+            } else if (item.table === "mess_expenses" && item.col === "id") {
+              const res = await cppApi.expenses.update(String(item.val), item.payload as any);
+              if (res.error) cppError = res.error;
             }
           } else if (item.action === "delete") {
             const targetId = String(item.val || (item.payload as any)?.id);

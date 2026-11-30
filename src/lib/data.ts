@@ -15,6 +15,7 @@ import {
   updateMemberStatusInStore,
   deleteMemberFromStore,
   addExpenseToStore,
+  updateExpenseInStore,
   deleteExpenseFromStore,
   addPaymentToStore,
   deletePaymentFromStore,
@@ -1045,6 +1046,87 @@ const storeDb = {
               registerBackgroundSync();
             }
             return { data: null, error: null };
+          }
+        }
+
+        if (table === "mess_expenses" && col === "id") {
+          const expenseId = String(val);
+          if (cppApi.isAvailable()) {
+            try {
+              const cppRes = await cppApi.expenses.update(expenseId, payload);
+              if (cppRes.error) {
+                return { data: null, error: { message: cppRes.error } };
+              }
+              if (messId) {
+                try {
+                  updateExpenseInStore(messId, expenseId, payload);
+                } catch {
+                  // ignore
+                }
+              }
+              return { data: payload, error: null };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "C++ expense update failed";
+              if (!isNetworkOrConnectionError(msg)) {
+                return { data: null, error: { message: msg } };
+              }
+            }
+          }
+
+          if (messId) {
+            updateExpenseInStore(messId, expenseId, payload);
+            let serverOk = false;
+            try {
+              const { saveRecordFn } = await import("./mess.functions");
+              const sRes = await saveRecordFn({
+                data: {
+                  messId,
+                  table: "mess_expenses",
+                  action: "update",
+                  payload,
+                  col: "id",
+                  val: expenseId,
+                  token: admin?.token || member?.token,
+                },
+              });
+              if (sRes && (sRes as { error?: string }).error) {
+                return { data: null, error: { message: (sRes as { error: string }).error! } };
+              }
+              if (sRes && !(sRes as { error?: string }).error) {
+                serverOk = true;
+              }
+            } catch (err) {
+              const isOffline =
+                (typeof navigator !== "undefined" && !navigator.onLine) ||
+                (err instanceof Error &&
+                  (err.message.includes("Failed to fetch") ||
+                    err.message.includes("NetworkError") ||
+                    err.name === "TypeError"));
+
+              if (!isOffline) {
+                const message = err instanceof Error ? err.message : "Failed to update expense";
+                return { data: null, error: { message } };
+              }
+            }
+
+            if (!serverOk) {
+              const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+              await enqueueSyncOperation({
+                uuid,
+                messId,
+                table: "mess_expenses",
+                action: "update",
+                payload,
+                col: "id",
+                val: expenseId,
+              });
+              if (typeof navigator !== "undefined" && navigator.onLine) {
+                executePendingSync(messId).catch(() => {});
+              } else {
+                registerBackgroundSync();
+              }
+            }
+            return { data: payload, error: null };
           }
         }
 
