@@ -143,6 +143,20 @@ void testMonthlyLedgerAndExemptions() {
     TEST_ASSERT(doubleEquals(ledger[2].shared, 0.0), "Left member skips shared bills (shared = 0.0)");
     TEST_ASSERT(doubleEquals(ledger[2].due, 50.0), "Left member total due = 50");
     TEST_ASSERT(doubleEquals(ledger[2].balance, -50.0), "Left member balance = -50");
+
+    auto pending = members[1];
+    pending.status = "new";
+    auto pendingLedger = services::AccountingEngine::buildLedger(
+        {pending}, meals, payments, rate, sharedBill
+    );
+    TEST_ASSERT(doubleEquals(pendingLedger[0].shared, 0.0), "Pending member does not share household bills");
+
+    auto rejected = members[1];
+    rejected.status = "rejected";
+    auto rejectedLedger = services::AccountingEngine::buildLedger(
+        {rejected}, meals, payments, rate, sharedBill
+    );
+    TEST_ASSERT(doubleEquals(rejectedLedger[0].shared, 0.0), "Rejected member does not share household bills");
 }
 
 void testCsvExportSanitization() {
@@ -221,6 +235,10 @@ void testValidationRules() {
     TEST_ASSERT(!validators::InputValidator::validateMealCount(1.5).has_value(), "Valid meal count accepted");
     TEST_ASSERT(validators::InputValidator::validateMealCount(-0.5).has_value(), "Negative meal count rejected");
     TEST_ASSERT(validators::InputValidator::validateMealCount(15.0).has_value(), "Excessive meal count (>10) rejected");
+
+    // 5. Membership verification status
+    TEST_ASSERT(!validators::InputValidator::validateMemberStatus("rejected").has_value(), "Rejected member status accepted");
+    TEST_ASSERT(validators::InputValidator::validateMemberStatus("unknown").has_value(), "Unknown member status rejected");
 }
 
 void testAccountingEdgeCases() {

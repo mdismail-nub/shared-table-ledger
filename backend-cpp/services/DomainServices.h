@@ -22,8 +22,8 @@ public:
         const std::string &phone,
         const std::string &room
     );
-    static bool updateStatus(const std::string &memberId, const std::string &status);
-    static bool deleteMember(const std::string &memberId);
+    static bool updateStatus(const std::string &messId, const std::string &memberId, const std::string &status);
+    static bool deleteMember(const std::string &messId, const std::string &memberId);
 };
 
 class MealService {

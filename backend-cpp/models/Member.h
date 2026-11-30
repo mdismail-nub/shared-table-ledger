@@ -16,7 +16,7 @@ struct Member {
     std::string phone;
     std::string room;
     std::string joined;
-    std::string status{"active"}; // "active" | "new" | "left"
+    std::string status{"active"}; // "active" | "new" | "rejected" | "left"
     std::string tone{"primary"};
     std::string createdAt;
 

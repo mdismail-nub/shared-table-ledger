@@ -76,12 +76,32 @@ bool DatabaseManager::runMigrations() {
                 phone VARCHAR(30) NOT NULL DEFAULT '',
                 room VARCHAR(30) NOT NULL DEFAULT '',
                 joined DATE NOT NULL DEFAULT CURRENT_DATE,
-                status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active','new','left')),
+                status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active','new','rejected','left')),
                 tone VARCHAR(20) NOT NULL DEFAULT 'primary',
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
-            CREATE UNIQUE INDEX IF NOT EXISTS mess_members_one_mess_per_user ON mess_members(user_id) WHERE user_id IS NOT NULL AND status <> 'left';
+            ALTER TABLE mess_members DROP CONSTRAINT IF EXISTS mess_members_status_check;
+            ALTER TABLE mess_members ADD CONSTRAINT mess_members_status_check CHECK (status IN ('active','new','rejected','left'));
+            DO $migration$
+            DECLARE
+                existing_predicate TEXT;
+            BEGIN
+                SELECT pg_get_expr(i.indpred, i.indrelid)
+                INTO existing_predicate
+                FROM pg_index i
+                JOIN pg_class idx ON idx.oid = i.indexrelid
+                WHERE idx.relname = 'mess_members_one_mess_per_user'
+                  AND i.indrelid = 'mess_members'::regclass;
+
+                IF existing_predicate IS NULL OR position('rejected' IN existing_predicate) = 0 THEN
+                    DROP INDEX IF EXISTS mess_members_one_mess_per_user;
+                    CREATE UNIQUE INDEX mess_members_one_mess_per_user
+                    ON mess_members(user_id)
+                    WHERE user_id IS NOT NULL AND status NOT IN ('left','rejected');
+                END IF;
+            END
+            $migration$;
             CREATE INDEX IF NOT EXISTS idx_mess_members_mess_id ON mess_members(mess_id);
 
             CREATE TABLE IF NOT EXISTS mess_meals (

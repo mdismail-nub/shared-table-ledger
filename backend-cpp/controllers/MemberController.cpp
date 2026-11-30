@@ -1,5 +1,6 @@
 #include "MemberController.h"
 #include "../services/DomainServices.h"
+#include "../validators/InputValidator.h"
 #include <drogon/drogon.h>
 
 namespace mess_manager {
@@ -90,7 +91,17 @@ void MemberController::updateStatus(
     }
 
     std::string status = (*json)["status"].asString();
-    bool ok = services::MemberService::updateStatus(id, status);
+    auto statusError = validators::InputValidator::validateMemberStatus(status);
+    if (statusError.has_value()) {
+        Json::Value error;
+        error["error"] = *statusError;
+        auto resp = drogon::HttpResponse::newHttpJsonResponse(error);
+        resp->setStatusCode(drogon::k400BadRequest);
+        callback(resp);
+        return;
+    }
+    std::string messId = req->attributes()->get<std::string>("messId");
+    bool ok = services::MemberService::updateStatus(messId, id, status);
     if (!ok) {
         auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
             Json::Value v; v["error"] = "Member not found"; return v;
@@ -109,11 +120,12 @@ void MemberController::updateStatus(
 }
 
 void MemberController::deleteMember(
-    const drogon::HttpRequestPtr &/*req*/,
+    const drogon::HttpRequestPtr &req,
     std::function<void(const drogon::HttpResponsePtr &)> &&callback,
     const std::string &id
 ) {
-    bool ok = services::MemberService::deleteMember(id);
+    std::string messId = req->attributes()->get<std::string>("messId");
+    bool ok = services::MemberService::deleteMember(messId, id);
     if (!ok) {
         auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value([]() {
             Json::Value v; v["error"] = "Member not found"; return v;

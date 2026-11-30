@@ -4,6 +4,7 @@
 #include "../utils/DateUtils.h"
 #include "../validators/InputValidator.h"
 #include <chrono>
+#include <iostream>
 
 namespace mess_manager {
 namespace services {
@@ -134,10 +135,13 @@ std::optional<models::GuestSession> AuthService::createGuestSession(
     }
 
     std::optional<std::string> resolvedMemberId = memberId;
+    std::optional<models::Member> createdMember;
 
     if (resolvedMemberId.has_value() && !resolvedMemberId->empty()) {
         auto existing = db.getMemberById(*resolvedMemberId);
-        if (!existing.has_value() || existing->messId != messOpt->id) {
+        if (!existing.has_value() || existing->messId != messOpt->id ||
+            existing->role != "member" || existing->status == "left" ||
+            existing->status == "rejected") {
             // If memberId doesn't exist yet in this mess and name was provided, create it
             if (name.has_value() && !name->empty()) {
                 resolvedMemberId = std::nullopt;
@@ -171,17 +175,7 @@ std::optional<models::GuestSession> AuthService::createGuestSession(
 
         if (db.addMember(newMem)) {
             resolvedMemberId = newMem.id;
-
-            models::Notification n;
-            n.id = utils::Crypto::generateUuid();
-            n.messId = messOpt->id;
-            n.senderId = newMem.id;
-            n.recipientId = std::nullopt;
-            n.title = "New Member Joined";
-            n.message = newMem.name + " joined the mess via invite link.";
-            n.type = "notice";
-            n.createdAt = utils::DateUtils::getCurrentLocalDate();
-            db.addNotification(n);
+            createdMember = newMem;
         }
     }
 
@@ -199,7 +193,27 @@ std::optional<models::GuestSession> AuthService::createGuestSession(
     session.revoked = false;
     session.createdAt = utils::DateUtils::getCurrentLocalDate();
 
-    db.createGuestSession(session);
+    if (!db.createGuestSession(session)) {
+        if (createdMember.has_value()) {
+            db.deleteMember(createdMember->id);
+        }
+        return std::nullopt;
+    }
+
+    if (createdMember.has_value()) {
+        models::Notification n;
+        n.id = utils::Crypto::generateUuid();
+        n.messId = messOpt->id;
+        n.senderId = createdMember->id;
+        n.recipientId = std::nullopt;
+        n.title = "New Member Joined";
+        n.message = createdMember->name + " joined the mess via invite link.";
+        n.type = "notice";
+        n.createdAt = utils::DateUtils::getCurrentLocalDate();
+        if (!db.addNotification(n)) {
+            std::cerr << "[Auth] Member joined, but the admin notification could not be saved.\n";
+        }
+    }
     return session;
 }
 

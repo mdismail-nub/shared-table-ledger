@@ -56,8 +56,8 @@ std::vector<models::LedgerRow> AccountingEngine::buildLedger(
             }
         }
 
-        // Former members who have left do not pay shared utility bills
-        double share = (m.status == "left") ? 0.0 : householdShare;
+        // Only verified members share household expenses.
+        double share = (m.status == "active") ? householdShare : 0.0;
         auto bal = calculateMemberBalance(paid, mealCount, mealRate, share);
 
         models::LedgerRow row;
@@ -104,7 +104,7 @@ models::Summary AccountingEngine::generateSummary(
 
     int activeCount = 0;
     for (const auto &m : members) {
-        if (m.status != "left") {
+        if (m.status == "active") {
             activeCount++;
         }
     }

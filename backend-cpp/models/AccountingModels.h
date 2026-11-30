@@ -39,7 +39,7 @@ struct Summary {
 struct LedgerRow {
     std::string memberId;
     std::string name;
-    std::string status{"active"}; // "active" | "new" | "left"
+    std::string status{"active"}; // "active" | "new" | "rejected" | "left"
     std::string room;
     std::string tone{"primary"};
     double meals{0.0};

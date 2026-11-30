@@ -33,23 +33,46 @@ export const lookupMessByCodeFn = createServerFn({ method: "POST" })
   });
 
 export const createGuestSessionFn = createServerFn({ method: "POST" })
-  .validator((d: { code: string; memberId?: string }) => {
-    if (!/^\d{6}$/.test((d?.code || "").trim())) {
-      throw new Error("Invalid 6-digit invitation code.");
-    }
-    return d;
-  })
+  .validator(
+    (d: { code: string; memberId?: string; name?: string; phone?: string; room?: string }) => {
+      if (!/^\d{6}$/.test((d?.code || "").trim())) {
+        throw new Error("Invalid 6-digit invitation code.");
+      }
+      return d;
+    },
+  )
   .handler(async ({ data }) => {
-    const { serverLookupMessByCode, createGuestToken } = await import(
-      "./server-storage.server"
-    );
+    const { serverJoinMessByCode, serverLookupMessByCode, createGuestToken } =
+      await import("./server-storage.server");
+    if (data.name?.trim()) {
+      const result = await serverJoinMessByCode({
+        code: data.code,
+        name: data.name.trim(),
+        ...(data.phone !== undefined ? { phone: data.phone } : {}),
+        ...(data.room !== undefined ? { room: data.room } : {}),
+      });
+      return {
+        token: result.token,
+        messId: result.messId,
+        role: "member" as const,
+        memberId: result.member.id,
+        member: result.member,
+      };
+    }
+
     const lookup = await serverLookupMessByCode(data.code);
     if (!lookup) {
       throw new Error("Mess not found with that code.");
     }
+    if (data.memberId) {
+      const member = lookup.members.find((candidate) => candidate.id === data.memberId);
+      if (!member || member.role !== "member") {
+        throw new Error("That member is not eligible to join this mess.");
+      }
+    }
     const role = data.memberId ? "member" : "guest";
     const token = createGuestToken(lookup.id, data.memberId, role);
-    return { token, messId: lookup.id, role };
+    return { token, messId: lookup.id, role, memberId: data.memberId };
   });
 
 export const createMessFn = createServerFn({ method: "POST" })
@@ -133,6 +156,8 @@ export const syncMessToServerFn = createServerFn({ method: "POST" })
     const verified = token ? verifyGuestToken(token) : null;
     return serverSyncMessRecord(
       data.record,
-      verified ? { userId: verified.token, role: verified.role, messId: verified.messId } : undefined,
+      verified
+        ? { userId: verified.token, role: verified.role, messId: verified.messId }
+        : undefined,
     );
   });

@@ -37,7 +37,15 @@ import {
   SheetDescription,
 } from "@/components/ui/sheet";
 import { useWorkspace } from "@/lib/workspace";
-import { db, useSave, today, formatLocalDate, getMemberSession, type NotificationItem } from "@/lib/data";
+import {
+  canMemberMessage,
+  db,
+  useSave,
+  today,
+  formatLocalDate,
+  getMemberSession,
+  type NotificationItem,
+} from "@/lib/data";
 import { getAdminSession } from "@/lib/mess-store";
 
 export function SendNotificationDialog({
@@ -82,7 +90,7 @@ export function SendNotificationDialog({
 
   if (!w.isAdmin) return null;
 
-  const eligibleMembers = w.members.filter((m) => m.status !== "left");
+  const eligibleMembers = w.members.filter((m) => m.status === "active");
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -271,6 +279,13 @@ export function MessageAdminDialog({
     if (w.own.status === "left") {
       throw new Error("Members marked as Left cannot send messages to the admin.");
     }
+    if (!canMemberMessage(w.own.status)) {
+      throw new Error(
+        w.own.status === "rejected"
+          ? "Your membership request was rejected. Contact the mess admin for help."
+          : "Your membership is pending admin verification. You can message the admin after approval.",
+      );
+    }
     const senderName = w.own.name;
     const senderRoom = w.own.room ? ` (Room ${w.own.room})` : "";
     const memberId = w.own.id;
@@ -304,6 +319,8 @@ export function MessageAdminDialog({
     if (res.error) throw new Error(res.error.message);
     return { error: null };
   }, "Message sent to Admin! Your manager will see this notice.");
+
+  if (!w.own || !canMemberMessage(w.own.status)) return null;
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -447,17 +464,9 @@ export function MessageAdminDialog({
             />
           </div>
 
-          {(!w.own || w.own.status === "left") && (
-            <p className="rounded-lg bg-amber-500/10 p-2.5 text-center text-xs font-medium text-amber-700 dark:text-amber-300">
-              {w.own?.status === "left"
-                ? "Members marked as Left cannot send notices to the admin."
-                : "Please rejoin using your mess invite link to send notices to the admin."}
-            </p>
-          )}
-
           <Button
             type="submit"
-            disabled={save.isPending || !w.own || w.own.status === "left"}
+            disabled={save.isPending || !w.own || !canMemberMessage(w.own.status)}
             className="w-full gap-2 font-bold"
           >
             {save.isPending ? (

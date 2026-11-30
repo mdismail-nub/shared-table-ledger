@@ -43,6 +43,13 @@
       "when": 1794048377000,
       "tag": "0005_restrict_anonymous_access_and_guest_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1794048378000,
+      "tag": "0006_member_verification",
+      "breakpoints": true
     }
   ]
 }

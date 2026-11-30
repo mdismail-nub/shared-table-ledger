@@ -117,6 +117,8 @@ const statusStyles = {
   Credit: "bg-primary-soft text-primary",
   Active: "bg-mint text-mint-foreground",
   New: "bg-cyan-soft text-foreground",
+  Verified: "bg-mint text-mint-foreground",
+  Rejected: "bg-destructive-soft text-destructive",
   Left: "bg-secondary text-muted-foreground",
   Meal: "bg-mint text-mint-foreground",
   Household: "bg-peach text-peach-foreground",

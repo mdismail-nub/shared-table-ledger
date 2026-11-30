@@ -1,5 +1,14 @@
 import type { Tone } from "@/components/app/ui";
-import type { Member, Meal, Expense, Payment, Mess, Summary, NotificationItem } from "./data";
+import type {
+  Member,
+  MemberStatus,
+  Meal,
+  Expense,
+  Payment,
+  Mess,
+  Summary,
+  NotificationItem,
+} from "./data";
 import { MEMBER_SESSION_KEY } from "./data";
 import { mealRate } from "./accounting";
 
@@ -781,7 +790,7 @@ export function findMessByInviteCode(code: string): { mess: Mess; members: Membe
     if (invite === cleanCode) {
       return {
         mess: record.mess,
-        members: record.members.filter((m) => m.status !== "left"),
+        members: record.members.filter((m) => m.status !== "left" && m.status !== "rejected"),
       };
     }
   }
@@ -823,7 +832,7 @@ export function calculateSummary(
     }
   }
 
-  const active_members = members.filter((m) => m.status !== "left").length;
+  const active_members = members.filter((m) => m.status === "active").length;
 
   return {
     food,
@@ -897,7 +906,7 @@ export function addMemberToStore(messId: string, member: Partial<Member>): Membe
     phone: member.phone?.trim() || "",
     room: member.room?.trim() || "",
     joined: member.joined || todayDate(),
-    status: (member.status as "active" | "new" | "left") || "active",
+    status: (member.status as MemberStatus) || "active",
     tone: (member.tone as Tone) || tones[Math.floor(Math.random() * tones.length)],
   };
 
@@ -909,7 +918,7 @@ export function addMemberToStore(messId: string, member: Partial<Member>): Membe
 export function updateMemberStatusInStore(
   messId: string,
   memberId: string,
-  status: "active" | "new" | "left",
+  status: MemberStatus,
 ) {
   const record = ensureStoredMess(messId);
   const target = record.members.find((m) => m.id === memberId);

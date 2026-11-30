@@ -26,7 +26,7 @@ export function buildLedger<T extends M>(
       .filter((x) => x.member_id === m.id)
       .reduce((s, x) => s + x.breakfast + x.lunch + x.dinner, 0);
     const paid = deposits.filter((x) => x.member_id === m.id).reduce((s, x) => s + x.amount, 0);
-    const share = m.status === "left" ? 0 : sharedShare;
+    const share = m.status === "active" ? sharedShare : 0;
     return {
       ...m,
       meals: mealCount,

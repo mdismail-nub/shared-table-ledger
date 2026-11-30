@@ -26,12 +26,12 @@ CREATE TABLE IF NOT EXISTS mess_members (
     phone VARCHAR(30) NOT NULL DEFAULT '',
     room VARCHAR(30) NOT NULL DEFAULT '',
     joined DATE NOT NULL DEFAULT CURRENT_DATE,
-    status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active','new','left')),
+    status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active','new','rejected','left')),
     tone VARCHAR(20) NOT NULL DEFAULT 'primary',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS mess_members_one_mess_per_user ON mess_members(user_id) WHERE user_id IS NOT NULL AND status <> 'left';
+CREATE UNIQUE INDEX IF NOT EXISTS mess_members_one_mess_per_user ON mess_members(user_id) WHERE user_id IS NOT NULL AND status NOT IN ('left','rejected');
 CREATE INDEX IF NOT EXISTS idx_mess_members_mess_id ON mess_members(mess_id);
 
 CREATE TABLE IF NOT EXISTS mess_meals (

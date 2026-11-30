@@ -63,7 +63,12 @@ export function createGuestToken(
   const db = readDatabase();
   if (!db.guestSessions) db.guestSessions = {};
   db.guestSessions[token] = session;
-  writeDatabase(db);
+  if (!writeDatabase(db)) {
+    memoryGuestSessions.delete(token);
+    delete db.guestSessions[token];
+    setGlobalDatabase(db);
+    throw new Error("Unable to persist the member session. Please try again.");
+  }
 
   return token;
 }
@@ -230,13 +235,14 @@ function readDatabase(): ServerDatabase {
   }
 }
 
-function writeDatabase(db: ServerDatabase) {
+function writeDatabase(db: ServerDatabase): boolean {
   setGlobalDatabase(db);
   try {
     ensureDirectoryExists();
     fs.writeFileSync(STORE_PATH, JSON.stringify(db, null, 2), "utf8");
+    return true;
   } catch {
-    // Non-fatal on serverless runtimes
+    return false;
   }
 }
 
@@ -279,7 +285,7 @@ export function calculateSummary(
     }
   }
 
-  const active_members = members.filter((m) => m.status !== "left").length;
+  const active_members = members.filter((m) => m.status === "active").length;
 
   return {
     food,
@@ -321,7 +327,7 @@ export async function serverLookupMessByCode(code: string) {
 
   // Sanitized member list: omit private phone numbers, user_ids, and left members
   const sanitizedMembers = record.members
-    .filter((m) => m.status !== "left")
+    .filter((m) => m.status !== "left" && m.status !== "rejected")
     .map((m) => ({
       id: m.id,
       name: m.name,
@@ -341,6 +347,67 @@ export async function serverLookupMessByCode(code: string) {
     household_categories: record.mess.household_categories,
     members: sanitizedMembers,
   };
+}
+
+export async function serverJoinMessByCode(params: {
+  code: string;
+  name: string;
+  phone?: string;
+  room?: string;
+}) {
+  const code = params.code.trim();
+  const name = params.name.trim();
+  if (!/^\d{6}$/.test(code)) throw new Error("Invitation code must be exactly 6 digits.");
+  if (name.length < 1 || name.length > 80) {
+    throw new Error("Member name must be between 1 and 80 characters.");
+  }
+
+  const db = readDatabase();
+  let messId = db.inviteIndex[code];
+  if (!messId || !db.messes[messId]) {
+    messId = Object.entries(db.messes).find(
+      ([, record]) => (record.mess as Mess & { invite_code?: string }).invite_code === code,
+    )?.[0];
+  }
+  const record = messId ? db.messes[messId] : undefined;
+  if (!record) throw new Error("No mess found with that invitation code.");
+
+  const tones: Member["tone"][] = ["mint", "peach", "lime", "cyan"];
+  const member: Member = {
+    id: `mem_${crypto.randomBytes(16).toString("hex")}`,
+    user_id: null,
+    role: "member",
+    name,
+    phone: (params.phone ?? "").trim().slice(0, 30),
+    room: (params.room ?? "").trim().slice(0, 30) || "Unassigned",
+    joined: new Date().toISOString().slice(0, 10),
+    status: "new",
+    tone: tones[record.members.length % tones.length] ?? "mint",
+  };
+  record.members.push(member);
+  record.notifications.unshift({
+    id: `ntf_${crypto.randomBytes(12).toString("hex")}`,
+    mess_id: record.mess.id,
+    sender_id: member.id,
+    recipient_id: null,
+    title: "New Member Joined",
+    message: `${name} joined the mess via invitation code.`,
+    type: "notice",
+    created_at: new Date().toISOString(),
+  });
+
+  let token: string;
+  try {
+    token = createGuestToken(record.mess.id, member.id, "member");
+  } catch (error) {
+    record.members = record.members.filter((candidate) => candidate.id !== member.id);
+    record.notifications = record.notifications.filter(
+      (notification) => notification.sender_id !== member.id,
+    );
+    setGlobalDatabase(db);
+    throw error;
+  }
+  return { member, messId: record.mess.id, token };
 }
 
 export async function serverCreateMess(params: {
@@ -419,9 +486,15 @@ export async function serverCreateMess(params: {
   db.inviteIndex[inviteCode] = messId;
 
   // Generate an admin guest/session token for the creator
-  const adminToken = createGuestToken(messId, adminMember.id, "admin");
-
-  writeDatabase(db);
+  let adminToken: string;
+  try {
+    adminToken = createGuestToken(messId, adminMember.id, "admin");
+  } catch (error) {
+    delete db.messes[messId];
+    delete db.inviteIndex[inviteCode];
+    setGlobalDatabase(db);
+    throw error;
+  }
 
   return {
     id: messId,
@@ -583,6 +656,7 @@ export function serverSaveRecord(params: {
       }
     }
   }
+  const hadRecord = !!record;
   if (!record) {
     record = {
       mess: {
@@ -620,6 +694,7 @@ export function serverSaveRecord(params: {
     };
     db.messes[params.messId] = record;
   }
+  const originalRecord = structuredClone(record);
 
   // Resolve authorization context
   let auth = params.auth;
@@ -640,6 +715,8 @@ export function serverSaveRecord(params: {
     process.env["NODE_ENV"] === "development" ||
     process.env["TEST"] === "true" ||
     process.env["VITEST"] === "true";
+  const isAdmin =
+    auth?.role === "admin" || (!!auth?.userId && auth.userId === record.mess.owner_id);
 
   // If auth is provided or in production, enforce strict RBAC
   if (auth || !isTestOrDev) {
@@ -651,20 +728,14 @@ export function serverSaveRecord(params: {
       return { error: "Forbidden: Cross-tenant mutations are prohibited." };
     }
 
-    const isAdmin =
-      auth.role === "admin" || (auth.userId && auth.userId === record.mess.owner_id);
-
     // Administrative write protection
     if (params.table === "messes" && !isAdmin) {
       return { error: "Forbidden: Only mess admins can update workspace settings." };
     }
 
     if (params.table === "mess_members") {
-      if (params.action === "delete" && !isAdmin) {
-        return { error: "Forbidden: Only mess admins can delete members." };
-      }
-      if (params.action === "update" && !isAdmin && auth.memberId !== params.val) {
-        return { error: "Forbidden: Members can only update their own profile." };
+      if (!isAdmin) {
+        return { error: "Forbidden: Only mess admins can change member records." };
       }
     }
 
@@ -675,9 +746,24 @@ export function serverSaveRecord(params: {
     if (params.table === "mess_notifications" && params.action === "insert") {
       const notif = params.payload as NotificationItem;
       if (!isAdmin) {
-        // Members can ONLY send notes to the admin
-        if (auth.memberId && notif.sender_id !== auth.memberId) {
-          return { error: "Forbidden: You cannot send notifications under another member's identity." };
+        const sender = auth.memberId
+          ? record.members.find((member) => member.id === auth.memberId)
+          : undefined;
+        const recipient = notif.recipient_id
+          ? record.members.find((member) => member.id === notif.recipient_id)
+          : undefined;
+        if (
+          auth.role !== "member" ||
+          !sender ||
+          sender.status !== "active" ||
+          notif.sender_id !== sender.id
+        ) {
+          return {
+            error: "Forbidden: Only verified members may message the mess admin.",
+          };
+        }
+        if (!recipient || recipient.role !== "admin") {
+          return { error: "Forbidden: Members can only send notes to the admin." };
         }
       }
     }
@@ -685,7 +771,16 @@ export function serverSaveRecord(params: {
 
   if (params.table === "mess_members") {
     if (params.action === "insert") {
+      if ((auth || !isTestOrDev) && !isAdmin) {
+        return { error: "Forbidden: Only mess admins can add members." };
+      }
       const payload = params.payload as Member;
+      if (payload.role !== "member") {
+        return { error: "Only member records may be added through this operation." };
+      }
+      if (!["active", "new", "rejected", "left"].includes(payload.status ?? "")) {
+        return { error: "Invalid member status." };
+      }
       const idx = record.members.findIndex((m) => m.id === payload.id);
       if (idx >= 0) {
         record.members[idx] = payload;
@@ -694,8 +789,44 @@ export function serverSaveRecord(params: {
       }
     } else if (params.action === "update" && params.col === "id") {
       const target = record.members.find((m) => m.id === params.val);
-      if (target) Object.assign(target, params.payload as Partial<Member>);
+      if (!target) return { error: "Member not found." };
+      const patch = params.payload as Partial<Member>;
+      if (target.role === "admin" && patch.status && patch.status !== target.status) {
+        return { error: "The mess admin status cannot be changed here." };
+      }
+      if (
+        "status" in patch &&
+        !["active", "new", "rejected", "left"].includes(patch.status ?? "")
+      ) {
+        return { error: "Invalid member status." };
+      }
+      const previousStatus = target.status;
+      Object.assign(target, patch, { id: target.id, user_id: target.user_id, role: target.role });
+      if (
+        previousStatus !== target.status &&
+        (target.status === "active" || target.status === "rejected")
+      ) {
+        const admin = record.members.find((member) => member.role === "admin");
+        const approved = target.status === "active";
+        record.notifications.unshift({
+          id: `ntf_${crypto.randomBytes(12).toString("hex")}`,
+          mess_id: record.mess.id,
+          sender_id: admin?.id ?? null,
+          recipient_id: target.id,
+          title: approved ? "Membership approved" : "Membership request rejected",
+          message: approved
+            ? "Your membership has been verified. You can now message the mess admin."
+            : "Your membership request was rejected. Contact the mess admin if you need help.",
+          type: "info",
+          created_at: new Date().toISOString(),
+        });
+      }
     } else if (params.action === "delete" && params.col === "id") {
+      const target = record.members.find((member) => member.id === params.val);
+      if (!target) return { error: "Member not found." };
+      if (target.role === "admin") {
+        return { error: "Cannot remove the mess administrator." };
+      }
       record.members = record.members.filter((m) => m.id !== params.val);
       record.meals = record.meals.filter((m) => m.member_id !== params.val);
       record.payments = record.payments.filter((p) => p.member_id !== params.val);
@@ -761,7 +892,12 @@ export function serverSaveRecord(params: {
     }
   }
 
-  writeDatabase(db);
+  if (!writeDatabase(db)) {
+    if (hadRecord) db.messes[record.mess.id] = originalRecord;
+    else delete db.messes[record.mess.id];
+    setGlobalDatabase(db);
+    return { error: "Unable to persist mess changes. Please try again." };
+  }
   return { ok: true };
 }
 
@@ -781,7 +917,9 @@ export async function serverSyncMessRecord(
   // Require admin authority to overwrite/merge workspace state
   if (auth || !isTestOrDev) {
     if (!auth || auth.role !== "admin") {
-      return { error: "Unauthorized: Only mess admins can perform bulk workspace synchronization." };
+      return {
+        error: "Unauthorized: Only mess admins can perform bulk workspace synchronization.",
+      };
     }
   }
 
@@ -817,7 +955,9 @@ export async function serverSyncMessRecord(
   if (invite) {
     db.inviteIndex[invite] = messId;
   }
-  writeDatabase(db);
+  if (!writeDatabase(db)) {
+    return { error: "Unable to persist the workspace synchronization. Please try again." };
+  }
 
   return { ok: true, record: db.messes[messId] || record };
 }

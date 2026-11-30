@@ -30,6 +30,8 @@ import {
 import { enqueueSyncOperation, cancelPendingOperationsForEntity } from "./offline-db";
 import { executePendingSync, registerBackgroundSync } from "./offline-sync";
 
+export type MemberStatus = "active" | "new" | "rejected" | "left";
+
 export type Member = {
   id: string;
   user_id: string | null;
@@ -38,9 +40,13 @@ export type Member = {
   phone: string;
   room: string;
   joined: string;
-  status: "active" | "new" | "left";
+  status: MemberStatus;
   tone: Tone;
 };
+
+export function canMemberMessage(status: MemberStatus): boolean {
+  return status === "active";
+}
 
 export type Meal = {
   id: string;
@@ -746,7 +752,7 @@ const storeDb = {
               role: payload.role || "member",
               ...memberData,
               joined: payload.joined || today(),
-              status: (payload.status as "active" | "new" | "left") || "active",
+              status: (payload.status as MemberStatus) || "active",
               tone: payload.tone || "primary",
             };
             if (messId) {

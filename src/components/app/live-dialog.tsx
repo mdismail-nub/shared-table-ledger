@@ -98,7 +98,7 @@ export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" })
       ? defaultMealCats
       : defaultHouseCats;
 
-  const eligibleMembers = w.members.filter((m) => m.status !== "left");
+  const eligibleMembers = w.members.filter((m) => m.status === "active");
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>

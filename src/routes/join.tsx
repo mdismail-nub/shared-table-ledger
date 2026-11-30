@@ -117,7 +117,7 @@ function JoinMessPage() {
 
   // Compute active members
   const activeMembers = useMemo(() => {
-    return membersList.filter((m) => m.status !== "left");
+    return membersList.filter((m) => m.status !== "left" && m.status !== "rejected");
   }, [membersList]);
 
   const displayCount = useMemo(() => {
@@ -253,7 +253,7 @@ function JoinMessPage() {
                 manager: sRes.manager,
                 code: clean,
                 currency: sRes.currency,
-                memberCount: sRes.members?.filter((m) => m.status !== "left").length,
+                memberCount: sRes.members?.filter((m) => m.status === "active").length,
                 timestamp: Date.now(),
               });
               if (sRes.members && sRes.members.length > 0) {
@@ -274,7 +274,7 @@ function JoinMessPage() {
                 manager: local.mess.manager,
                 code: clean,
                 currency: local.mess.currency,
-                memberCount: local.members?.filter((m) => m.status !== "left").length,
+                memberCount: local.members?.filter((m) => m.status === "active").length,
                 timestamp: Date.now(),
               });
               if (local.members && local.members.length > 0) {
@@ -303,7 +303,7 @@ function JoinMessPage() {
               manager: cppRes.data.manager,
               code: clean,
               currency: cppRes.data.currency,
-              memberCount: cppRes.data.members?.filter((m) => m.status !== "left").length,
+              memberCount: cppRes.data.members?.filter((m) => m.status === "active").length,
               timestamp: Date.now(),
             });
             if (cppRes.data.members && cppRes.data.members.length > 0) {
@@ -473,6 +473,9 @@ function JoinMessPage() {
 
       let guestToken: string | undefined;
       const config = cppApi.getConfigStatus();
+      if (config.isProduction && !cppApi.isAvailable()) {
+        throw new Error("The member service is not configured. Please contact the mess admin.");
+      }
 
       // 1. Try C++ Drogon REST Backend (when available)
       if (cppApi.isAvailable()) {
@@ -502,11 +505,34 @@ function JoinMessPage() {
           }
         } catch (err) {
           if (config.isProduction) {
-            toast.error(err instanceof Error ? err.message : "Failed to connect to C++ backend.");
-            setBusy(false);
-            return;
+            throw err;
           }
         }
+      }
+      if (isNewMember && guestToken && !memberIdToUse) {
+        throw new Error("The member service did not return the new member record.");
+      }
+
+      if (!guestToken) {
+        const { createGuestSessionFn } = await import("@/lib/mess.functions");
+        const sessionRes = await createGuestSessionFn({
+          data: isNewMember
+            ? {
+                code: inviteData.code,
+                name: memberNameToUse,
+                phone: phone.trim(),
+                room: room.trim() || "Unassigned",
+              }
+            : { code: inviteData.code, memberId: memberIdToUse },
+        });
+        if (!sessionRes?.token) {
+          throw new Error("The member service did not create a session.");
+        }
+        if (isNewMember && !sessionRes.memberId) {
+          throw new Error("The member service did not return the new member record.");
+        }
+        guestToken = sessionRes.token;
+        if (sessionRes.memberId) memberIdToUse = sessionRes.memberId;
       }
 
       if (isNewMember) {
@@ -547,42 +573,7 @@ function JoinMessPage() {
         memberIdToUse = newMemId;
       }
 
-      if (!guestToken) {
-        try {
-          const { createGuestSessionFn } = await import("@/lib/mess.functions");
-          const sessionRes = await createGuestSessionFn({
-            data: { code: inviteData.code, memberId: memberIdToUse },
-          });
-          if (sessionRes?.token) {
-            guestToken = sessionRes.token;
-          }
-        } catch {
-          // non-fatal in offline mode
-        }
-      }
-
-      // Save member directly to server
-      if (selectedMemberId === "new") {
-        try {
-          const { saveRecordFn } = await import("@/lib/mess.functions");
-          const targetMem = currentRecord.members.find((m) => m.id === memberIdToUse);
-          if (targetMem) {
-            await saveRecordFn({
-              data: {
-                messId: inviteData.id,
-                table: "mess_members",
-                action: "insert",
-                payload: targetMem,
-                token: guestToken,
-              },
-            });
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      // Save updated record locally
+      // Keep a local cache for offline reads; the server session above is authoritative.
       saveStoredMess(inviteData.id, currentRecord);
 
       // Set member session
@@ -594,14 +585,6 @@ function JoinMessPage() {
         memberName: memberNameToUse,
         token: guestToken,
       });
-
-      // Server sync
-      try {
-        const { syncMessToServerFn } = await import("@/lib/mess.functions");
-        await syncMessToServerFn({ data: { record: currentRecord, token: guestToken } });
-      } catch {
-        // ignore
-      }
 
       await qc.invalidateQueries();
       toast.success(`Welcome to ${inviteData.name}, ${memberNameToUse}! 🎉`);

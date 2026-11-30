@@ -4,7 +4,7 @@ export interface InviteMemberSummary {
   role?: "admin" | "member";
   room?: string;
   phone?: string;
-  status?: "active" | "new" | "left";
+  status?: "active" | "new" | "rejected" | "left";
   tone?: string;
 }
 
@@ -60,7 +60,7 @@ export function decodeInviteToken(token: string): InvitePayload | null {
     if (data && (data.id || data.name)) {
       if (Array.isArray(data.members) && (!data.memberCount || data.memberCount <= 0)) {
         data.memberCount = data.members.filter(
-          (m: { status?: string }) => m.status !== "left",
+          (m: { status?: string }) => m.status === "active",
         ).length;
       }
       return data as InvitePayload;
@@ -89,7 +89,7 @@ export function createMessInviteLink(params: {
     role?: "admin" | "member";
     room?: string;
     phone?: string;
-    status?: "active" | "new" | "left";
+    status?: "active" | "new" | "rejected" | "left";
     tone?: string;
   }> | undefined;
 }): string {

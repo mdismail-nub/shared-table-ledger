@@ -128,7 +128,7 @@ void WorkspaceController::previewMessByCode(
 
     Json::Value membersArray(Json::arrayValue);
     for (const auto &m : members) {
-        if (m.status != "left") {
+        if (m.status != "left" && m.status != "rejected") {
             // Public sanitized profile: id, name, room, tone, role, status (NEVER phone or user_id)
             Json::Value memVal;
             memVal["id"] = m.id;

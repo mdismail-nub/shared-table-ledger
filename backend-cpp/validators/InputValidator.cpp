@@ -67,8 +67,8 @@ std::optional<std::string> InputValidator::validateExpenseType(const std::string
 }
 
 std::optional<std::string> InputValidator::validateMemberStatus(const std::string &status) {
-    if (status != "active" && status != "new" && status != "left") {
-        return "Member status must be 'active', 'new', or 'left'.";
+    if (status != "active" && status != "new" && status != "rejected" && status != "left") {
+        return "Member status must be 'active', 'new', 'rejected', or 'left'.";
     }
     return std::nullopt;
 }

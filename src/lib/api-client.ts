@@ -3,7 +3,16 @@
 
 import { getAdminSession } from "./mess-store";
 import { getMemberSession } from "./data";
-import type { Mess, Member, Meal, Expense, Payment, Summary, NotificationItem } from "./data";
+import type {
+  Mess,
+  Member,
+  MemberStatus,
+  Meal,
+  Expense,
+  Payment,
+  Summary,
+  NotificationItem,
+} from "./data";
 import type { WorkspacePayload } from "./workspace";
 
 const isBrowser = typeof window !== "undefined";
@@ -281,7 +290,7 @@ export const cppApi = {
                 body: JSON.stringify(member),
             });
         },
-        async updateStatus(id: string, status: "active" | "new" | "left") {
+        async updateStatus(id: string, status: MemberStatus) {
             return request<{ success: boolean }>(`/api/members/${id}/status`, {
                 method: "PUT",
                 body: JSON.stringify({ status }),

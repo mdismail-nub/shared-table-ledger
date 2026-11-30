@@ -5,6 +5,7 @@
 #include "../utils/DateUtils.h"
 #include "../utils/CsvHelper.h"
 #include "../validators/InputValidator.h"
+#include <algorithm>
 
 namespace mess_manager {
 namespace services {
@@ -39,18 +40,27 @@ std::pair<bool, std::string> MemberService::addMember(
     return {ok, m.id};
 }
 
-bool MemberService::updateStatus(const std::string &memberId, const std::string &status) {
+bool MemberService::updateStatus(
+    const std::string &messId,
+    const std::string &memberId,
+    const std::string &status
+) {
+    if (validators::InputValidator::validateMemberStatus(status).has_value()) return false;
+
     auto &db = repositories::DatabaseManager::instance();
     auto memOpt = db.getMemberById(memberId);
-    if (!memOpt.has_value()) return false;
+    if (!memOpt.has_value() || memOpt->messId != messId || memOpt->role == "admin") return false;
 
     auto m = *memOpt;
     m.status = status;
     return db.updateMember(m);
 }
 
-bool MemberService::deleteMember(const std::string &memberId) {
-    return repositories::DatabaseManager::instance().deleteMember(memberId);
+bool MemberService::deleteMember(const std::string &messId, const std::string &memberId) {
+    auto &db = repositories::DatabaseManager::instance();
+    auto memOpt = db.getMemberById(memberId);
+    return memOpt.has_value() && memOpt->messId == messId &&
+        memOpt->role != "admin" && db.deleteMember(memberId);
 }
 
 // --- MealService ---
@@ -198,6 +208,34 @@ std::pair<bool, std::string> NotificationService::sendNotification(
     auto msgErr = validators::InputValidator::validateNotificationMessage(message);
     if (msgErr.has_value()) return {false, *msgErr};
 
+    auto &db = repositories::DatabaseManager::instance();
+    const auto members = db.getMembersByMessId(messId);
+    auto findMember = [&](const std::string &id) {
+        return std::find_if(members.begin(), members.end(), [&](const models::Member &member) {
+            return member.id == id;
+        });
+    };
+
+    if (senderId.has_value()) {
+        const auto sender = findMember(*senderId);
+        if (sender == members.end()) return {false, "Sender is not a member of this mess."};
+        if (sender->role == "member") {
+            if (sender->status != "active") {
+                return {false, "Only verified members may message the mess admin."};
+            }
+            if (!recipientId.has_value()) {
+                return {false, "Members can only send direct messages to the mess admin."};
+            }
+            const auto recipient = findMember(*recipientId);
+            if (recipient == members.end() || recipient->role != "admin") {
+                return {false, "Members can only message an admin of this mess."};
+            }
+        }
+    }
+    if (recipientId.has_value() && findMember(*recipientId) == members.end()) {
+        return {false, "Recipient is not a member of this mess."};
+    }
+
     models::Notification n;
     n.id = utils::Crypto::generateUuid();
     n.messId = messId;
@@ -208,7 +246,7 @@ std::pair<bool, std::string> NotificationService::sendNotification(
     n.type = type.empty() ? "notice" : type;
     n.createdAt = utils::DateUtils::getCurrentLocalDate();
 
-    bool ok = repositories::DatabaseManager::instance().addNotification(n);
+    bool ok = db.addNotification(n);
     return {ok, n.id};
 }
 

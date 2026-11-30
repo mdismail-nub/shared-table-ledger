@@ -4,6 +4,7 @@ import {
   serverGetWorkspace,
   serverSaveRecord,
   serverLookupMessByCode,
+  serverJoinMessByCode,
   createGuestToken,
   verifyGuestToken,
 } from "@/lib/server-storage.server";
@@ -46,6 +47,25 @@ describe("Security Regression Test Suite", () => {
 
       // Member joins
       const memberToken = createGuestToken(mess.id, "mem_regular_1", "member");
+
+      const addTarget = serverSaveRecord({
+        messId: mess.id,
+        table: "mess_members",
+        action: "insert",
+        payload: {
+          id: "mem_other_user",
+          user_id: null,
+          role: "member",
+          name: "Other Member",
+          phone: "",
+          room: "A-2",
+          joined: "2026-11-01",
+          status: "active",
+          tone: "mint",
+        },
+        auth: { role: "admin", messId: mess.id },
+      });
+      expect(addTarget.ok).toBe(true);
 
       // Regular member attempts to delete another member
       const deleteRes = serverSaveRecord({
@@ -154,6 +174,76 @@ describe("Security Regression Test Suite", () => {
       // Non-existent or empty token returns null
       expect(verifyGuestToken("")).toBeNull();
       expect(verifyGuestToken("gst_non_existent_token_123")).toBeNull();
+    });
+
+    describe("3a. Member Verification", () => {
+      it("persists new invite joins as pending and prevents self-verification and pending messages", async () => {
+        const mess = await serverCreateMess({
+          name: "Verification Test Mess",
+          manager: "Verification Admin",
+        });
+        const joined = await serverJoinMessByCode({
+          code: mess.invite_code,
+          name: "Pending Member",
+        });
+        const adminMemberId = `mem_${mess.owner_id.slice(0, 8)}`;
+
+        expect(joined.member.status).toBe("new");
+
+        const selfVerification = serverSaveRecord({
+          messId: mess.id,
+          table: "mess_members",
+          action: "update",
+          col: "id",
+          val: joined.member.id,
+          payload: { status: "active" },
+          token: joined.token,
+        });
+        expect(selfVerification.error).toMatch(/Only mess admins/);
+
+        const pendingMessage = serverSaveRecord({
+          messId: mess.id,
+          table: "mess_notifications",
+          action: "insert",
+          payload: {
+            id: "pending_member_message",
+            mess_id: mess.id,
+            sender_id: joined.member.id,
+            recipient_id: adminMemberId,
+            title: "Test message",
+            message: "This should be rejected while verification is pending.",
+            type: "notice",
+            created_at: new Date().toISOString(),
+          },
+          token: joined.token,
+        });
+        expect(pendingMessage.error).toMatch(/verified members/);
+
+        const approval = serverSaveRecord({
+          messId: mess.id,
+          table: "mess_members",
+          action: "update",
+          col: "id",
+          val: joined.member.id,
+          payload: { status: "active" },
+          token: mess.token,
+        });
+        expect(approval.ok).toBe(true);
+
+        const workspace = await serverGetWorkspace({
+          messId: mess.id,
+          month: "2026-11",
+          token: joined.token,
+        });
+        expect(workspace?.members.find((member) => member.id === joined.member.id)?.status).toBe(
+          "active",
+        );
+        expect(
+          workspace?.notifications.some(
+            (notification) => notification.title === "Membership approved",
+          ),
+        ).toBe(true);
+      });
     });
   });
 
