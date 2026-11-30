@@ -332,19 +332,11 @@ function JoinMessPage() {
     }
   };
 
-  // Full invite link for sharing
+  // Short invite link for sharing — just /join?code=XXXXXX
   const shareableUrl = useMemo(() => {
-    if (!inviteData) return "";
-    return createMessInviteLink({
-      id: inviteData.id,
-      name: inviteData.name,
-      manager: inviteData.manager,
-      code: inviteData.code,
-      currency: inviteData.currency,
-      memberCount: displayCount,
-      members: membersList,
-    });
-  }, [inviteData, displayCount, membersList]);
+    if (!inviteData?.code) return "";
+    return createMessInviteLink({ code: inviteData.code });
+  }, [inviteData?.code]);
 
   // Copy functions
   const copyInviteLink = async () => {

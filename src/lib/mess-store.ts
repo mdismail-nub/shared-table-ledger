@@ -983,10 +983,13 @@ export function updateExpenseInStore(messId: string, expenseId: string, updates:
   const record = ensureStoredMess(messId);
   const idx = record.expenses.findIndex((e) => e.id === expenseId);
   if (idx < 0) return null;
+  const existing = record.expenses[idx];
+  if (!existing) return null;
   const updated: Expense = {
-    ...record.expenses[idx],
+    ...existing,
     ...updates,
-    amount: updates.amount !== undefined ? Number(updates.amount) : record.expenses[idx].amount,
+    id: existing.id,
+    amount: updates.amount !== undefined ? Number(updates.amount) : existing.amount,
   };
   record.expenses[idx] = updated;
   saveStoredMess(messId, record);

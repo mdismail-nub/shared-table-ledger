@@ -12,6 +12,8 @@ import {
 } from "@/components/ui/dialog";
 import { useSave, db, today } from "@/lib/data";
 import { useWorkspace } from "@/lib/workspace";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" }) {
   const [open, setOpen] = useState(false);
@@ -303,6 +305,7 @@ export function EditExpenseDialog({
   const [description, setDescription] = useState(expense.description || "");
   const [method, setMethod] = useState(expense.method || "Cash");
   const w = useWorkspace();
+  const qc = useQueryClient();
 
   const handleOpenChange = (isOpen: boolean) => {
     setOpen(isOpen);
@@ -316,31 +319,38 @@ export function EditExpenseDialog({
     }
   };
 
-  const save = useSave(async (e: React.FormEvent) => {
-    e.preventDefault();
-    const numAmount = Number(amount);
-    if (!date) throw new Error("Please select a valid date.");
-    if (!category) throw new Error("Please select an expense category.");
-    if (isNaN(numAmount) || numAmount <= 0 || numAmount >= 10000000) {
-      throw new Error("Please enter a valid amount between ৳0.01 and ৳9,999,999.");
-    }
-    const res = await db
-      .from("mess_expenses")
-      .update({
-        date,
-        type,
-        category: category.slice(0, 60),
-        description: description.slice(0, 300),
-        amount: numAmount,
-        method: method || "Cash",
-      })
-      .eq("id", expense.id);
+  const save = useMutation({
+    mutationFn: async (e: React.FormEvent) => {
+      e.preventDefault();
+      const numAmount = Number(amount);
+      if (!date) throw new Error("Please select a valid date.");
+      if (!category) throw new Error("Please select an expense category.");
+      if (isNaN(numAmount) || numAmount <= 0 || numAmount >= 10000000) {
+        throw new Error("Please enter a valid amount between ৳0.01 and ৳9,999,999.");
+      }
+      const res = await db
+        .from("mess_expenses")
+        .update({
+          date,
+          type,
+          category: category.slice(0, 60),
+          description: description.slice(0, 300),
+          amount: numAmount,
+          method: method || "Cash",
+        })
+        .eq("id", expense.id);
 
-    if (res && (res as { error?: { message?: string } }).error) {
-      throw new Error((res as { error: { message: string } }).error.message);
-    }
-    setOpen(false);
-  }, "Expense updated");
+      if (res && (res as { error?: { message?: string } }).error) {
+        throw new Error((res as { error: { message: string } }).error.message);
+      }
+      setOpen(false);
+    },
+    onSuccess: () => {
+      toast.success("Expense updated");
+      qc.invalidateQueries();
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   if (!w.isAdmin) return null;
 
@@ -415,7 +425,7 @@ export function EditExpenseDialog({
                       ? w.mess.household_categories
                       : defaultHouseCats;
                 if (cats && cats.length > 0 && !cats.includes(category)) {
-                  setCategory(cats[0]);
+                  setCategory(cats[0] ?? "");
                 }
               }}
               className={selectClass}

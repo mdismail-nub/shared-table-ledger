@@ -72,79 +72,43 @@ export function decodeInviteToken(token: string): InvitePayload | null {
 }
 
 /**
- * Generates a full shareable invite URL for a mess.
+ * Generates a short shareable invite URL for a mess.
+ * Format: /join?code=XXXXXX
+ * The join page performs a server lookup to resolve mess details from the code.
  */
 export function createMessInviteLink(params: {
-  id: string;
-  name: string;
-  manager: string;
+  id?: string;
+  name?: string;
+  manager?: string;
   code: string;
   currency?: string | undefined;
   memberCount?: number | undefined;
-  members?:
-    | Array<{
-        id: string;
-        name: string;
-        role?: "admin" | "member";
-        room?: string;
-        phone?: string;
-        status?: "active" | "new" | "left";
-        tone?: string;
-      }>
-    | undefined;
+  members?: Array<{
+    id: string;
+    name: string;
+    role?: "admin" | "member";
+    room?: string;
+    phone?: string;
+    status?: "active" | "new" | "left";
+    tone?: string;
+  }> | undefined;
 }): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const members: InviteMemberSummary[] | undefined = params.members?.map((m) => ({
-    id: m.id,
-    name: m.name,
-    role: m.role || "member",
-    room: m.room || "",
-    phone: m.phone || "",
-    status: m.status || "active",
-    tone: m.tone || "mint",
-  }));
-
-  const activeCount =
-    typeof params.memberCount === "number" && params.memberCount > 0
-      ? params.memberCount
-      : members && members.length > 0
-        ? members.filter((m) => m.status !== "left").length
-        : undefined;
-
-  const token = encodeInviteToken({
-    id: params.id,
-    name: params.name,
-    manager: params.manager,
-    code: params.code,
-    currency: params.currency || "BDT (৳)",
-    memberCount: activeCount,
-    members,
-    timestamp: Date.now(),
-  });
-
-  const query = new URLSearchParams({
-    join: "1",
-    t: token,
-    id: params.id,
-    name: params.name,
-    mgr: params.manager,
-    code: params.code,
-  });
-
-  if (typeof activeCount === "number" && activeCount > 0) {
-    query.set("mc", String(activeCount));
-  }
-
-  return `${origin}/join?${query.toString()}`;
+  // Short link — just the 6-digit code. The join page looks up mess details.
+  return `${origin}/join?code=${encodeURIComponent(params.code)}`;
 }
 
 /**
  * Parses invite parameters from any URL query string.
+ * Returns null when only a bare ?code= is present (no id/name/token) —
+ * the join page will perform a server lookup for those short links.
  */
 export function parseInviteFromUrl(search: string): InvitePayload | null {
   if (!search) return null;
   try {
     const params = new URLSearchParams(search);
+
+    // 1. Try the encoded base64 token (legacy full links)
     const token = params.get("t") || params.get("token") || params.get("d");
     if (token) {
       const decoded = decodeInviteToken(token);
@@ -159,18 +123,22 @@ export function parseInviteFromUrl(search: string): InvitePayload | null {
     const mc = params.get("mc");
     const memberCount = mc ? Number(mc) : undefined;
 
-    if (id || name || code) {
+    // 2. Full query params (legacy links with id + name + code)
+    if (id && name) {
       return {
-        id: id || `mess_${Date.now()}`,
-        name: name || "Shared Mess",
+        id,
+        name,
         manager: manager || "Admin",
-        code: code || "123456",
+        code: code || "",
         currency,
         memberCount:
           typeof memberCount === "number" && !isNaN(memberCount) ? memberCount : undefined,
         timestamp: Date.now(),
       };
     }
+
+    // 3. Short link (/join?code=XXXXXX) — return null so join page does a lookup
+    // The mount effect in JoinMessPage handles ?code= via handleLookupCode()
     return null;
   } catch {
     return null;

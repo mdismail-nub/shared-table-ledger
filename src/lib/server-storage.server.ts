@@ -706,10 +706,14 @@ export function serverSaveRecord(params: {
     } else if (params.action === "update" && params.col === "id") {
       const idx = record.expenses.findIndex((e) => e.id === params.val);
       if (idx >= 0) {
-        record.expenses[idx] = {
-          ...record.expenses[idx],
-          ...(params.payload as Partial<Expense>),
-        };
+        const existing = record.expenses[idx];
+        if (existing) {
+          record.expenses[idx] = {
+            ...existing,
+            ...(params.payload as Partial<Expense>),
+            id: existing.id,
+          };
+        }
       }
     } else if (params.action === "delete" && params.col === "id") {
       record.expenses = record.expenses.filter((e) => e.id !== params.val);

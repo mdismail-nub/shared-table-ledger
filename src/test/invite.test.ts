@@ -29,7 +29,7 @@ describe("Mess Invitation Link and Token System", () => {
     expect(decoded?.code).toBe("582910");
   });
 
-  it("generates a complete valid invitation URL", () => {
+  it("generates a short invitation URL with only the 6-digit code", () => {
     const link = createMessInviteLink({
       id: "mess_central_1",
       name: "Bashundhara Flat 4B",
@@ -39,13 +39,16 @@ describe("Mess Invitation Link and Token System", () => {
     });
 
     expect(link).toContain("/join?");
-    expect(link).toContain("join=1");
     expect(link).toContain("code=839201");
-    expect(link).toContain("id=mess_central_1");
+    // Short link must NOT contain the messy legacy params
+    expect(link).not.toContain("join=1");
+    expect(link).not.toContain("id=mess_central_1");
+    // The full URL must be short (under 100 chars in test env)
+    expect(link.length).toBeLessThan(100);
   });
 
   it("parses invite parameters from query string with fallback to plain query params", () => {
-    // 1. From token query
+    // 1. From token query (legacy full links still parse correctly)
     const token = encodeInviteToken({
       id: "mess_abc_1",
       name: "Sunrise Mess",
@@ -57,8 +60,13 @@ describe("Mess Invitation Link and Token System", () => {
     expect(parsed1?.name).toBe("Sunrise Mess");
     expect(parsed1?.code).toBe("112233");
 
-    // 3. With memberCount and members
-    const linkWithMc = createMessInviteLink({
+    // 2. Short link (/join?code=XXXXXX) returns null — join page will do a lookup
+    const shortLinkSearch = "?code=998877";
+    const parsedShort = parseInviteFromUrl(shortLinkSearch);
+    expect(parsedShort).toBeNull(); // by design — triggers server lookup
+
+    // 3. Short link still contains only the code
+    const shortLink = createMessInviteLink({
       id: "mess_xyz",
       name: "Green House",
       manager: "Rafiq",
@@ -70,10 +78,8 @@ describe("Mess Invitation Link and Token System", () => {
         { id: "m3", name: "Kashif", role: "member", status: "active" },
       ],
     });
-    expect(linkWithMc).toContain("mc=3");
-    const parsed3 = parseInviteFromUrl(`?${linkWithMc.split("?")[1]}`);
-    expect(parsed3?.memberCount).toBe(3);
-    expect(parsed3?.members).toHaveLength(3);
-    expect(parsed3?.members?.[1]?.name).toBe("Joy");
+    expect(shortLink).toContain("code=998877");
+    expect(shortLink).not.toContain("mc=3"); // member count NOT in short link
+    expect(shortLink.length).toBeLessThan(100);
   });
 });

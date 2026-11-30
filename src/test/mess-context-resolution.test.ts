@@ -154,7 +154,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         })
       );
       expect(res.error).toBeNull();
-      expect((res.data as { id: string }).id).toBe("exp_cpp_mock_123");
+      expect((res.data as unknown as { id: string }).id).toBe("exp_cpp_mock_123");
     });
 
     it("db.from('payments').insert dispatches to cppApi when available", async () => {
@@ -185,7 +185,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         })
       );
       expect(res.error).toBeNull();
-      expect((res.data as { id: string }).id).toBe("pay_cpp_mock_456");
+      expect((res.data as unknown as { id: string }).id).toBe("pay_cpp_mock_456");
     });
 
     it("db.from('mess_meals').upsert dispatches to cppApi when available", async () => {
