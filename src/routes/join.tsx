@@ -21,7 +21,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { pageMeta } from "@/lib/meta";
-import { getInviteCodeFromSearch, createMessInviteLink, type InvitePayload } from "@/lib/invite";
+import {
+  getInviteCodeFromSearch,
+  createMessInviteLink,
+  lookupMessInvitation,
+  type InvitePayload,
+} from "@/lib/invite";
 import { cppApi } from "@/lib/api-client";
 import { getStoredMess, saveStoredMess, getAdminSession } from "@/lib/mess-store";
 import { setMemberSession, type Member } from "@/lib/data";
@@ -94,56 +99,17 @@ function JoinMessPage() {
   }, [activeMembers.length, inviteData?.memberCount]);
 
   const lookupInvite = useCallback(async (code: string): Promise<InvitePayload> => {
-    const clean = code.trim().replace(/\D/g, "").slice(0, 6);
-    if (!/^\d{6}$/.test(clean)) {
-      throw new Error("Enter a valid 6-digit invitation code.");
-    }
-
-    const config = cppApi.getConfigStatus();
-    if (config.isProduction && !config.isConfigured) {
-      throw new Error(config.errorMessage || "Production C++ backend is not configured.");
-    }
-
-    if (cppApi.isAvailable()) {
-      const cppRes = await cppApi.workspace.previewMess(clean);
-      if (cppRes.data && !cppRes.error) {
-        return {
-          id: cppRes.data.id,
-          name: cppRes.data.name,
-          manager: cppRes.data.manager,
-          code: clean,
-          currency: cppRes.data.currency,
-          memberCount: cppRes.data.members?.filter((m) => m.status === "active").length,
-          members: cppRes.data.members,
-          timestamp: Date.now(),
-        };
-      }
-      if (config.isProduction) {
-        throw new Error(
-          cppRes.error ||
-            "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
-        );
-      }
-    }
-
-    const { lookupMessByCodeFn } = await import("@/lib/mess.functions");
-    const serverResult = await lookupMessByCodeFn({ data: { code: clean } });
-    if (serverResult) {
-      return {
-        id: serverResult.id,
-        name: serverResult.name,
-        manager: serverResult.manager,
-        code: clean,
-        currency: serverResult.currency,
-        memberCount: serverResult.members?.filter((m) => m.status === "active").length,
-        members: serverResult.members as Member[],
-        timestamp: Date.now(),
-      };
-    }
-
-    throw new Error(
-      "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
-    );
+    const res = await lookupMessInvitation(code);
+    return {
+      id: res.id,
+      name: res.name,
+      manager: res.manager,
+      code: res.code,
+      currency: res.currency,
+      memberCount: res.memberCount,
+      members: res.members,
+      timestamp: Date.now(),
+    };
   }, []);
 
   const handleLookupCode = useCallback(
@@ -257,10 +223,6 @@ function JoinMessPage() {
       }
 
       let guestToken: string | undefined;
-      const config = cppApi.getConfigStatus();
-      if (config.isProduction && !cppApi.isAvailable()) {
-        throw new Error("The member service is not configured. Please contact the mess admin.");
-      }
 
       // 1. Try C++ Drogon REST Backend (when available)
       if (cppApi.isAvailable()) {
@@ -286,14 +248,39 @@ function JoinMessPage() {
             if (cppSession.data.member_id) {
               memberIdToUse = cppSession.data.member_id;
             }
-          } else if (config.isProduction) {
-            throw new Error(
-              cppSession.error ||
-                "This invitation could not be used. It may have expired or already been revoked.",
-            );
+          } else if (cppSession.isNetworkError === false && cppSession.error) {
+            // Only fall back to server-storage if C++ backend didn't reject a known code;
+            // if server-storage also lacks it, surface the C++ rejection message.
+            try {
+              const { createGuestSessionFn } = await import("@/lib/mess.functions");
+              const fallbackSession = await createGuestSessionFn({
+                data: isNewMember
+                  ? {
+                      code: currentInvite.code,
+                      name: memberNameToUse,
+                      phone: phone.trim(),
+                      room: room.trim() || "Unassigned",
+                    }
+                  : { code: currentInvite.code, memberId: memberIdToUse },
+              });
+              if (fallbackSession?.token && fallbackSession.messId === currentInvite.id) {
+                guestToken = fallbackSession.token;
+                if (fallbackSession.memberId) memberIdToUse = fallbackSession.memberId;
+              }
+            } catch {
+              // Ignore fallback miss and surface the authoritative C++ error below
+            }
+            if (!guestToken) {
+              throw new Error(cppSession.error);
+            }
           }
         } catch (err) {
-          if (config.isProduction) {
+          if (
+            err instanceof Error &&
+            (err.message.includes("invalid or expired") ||
+              err.message.includes("different mess") ||
+              err.message.includes("no longer available"))
+          ) {
             throw err;
           }
         }
