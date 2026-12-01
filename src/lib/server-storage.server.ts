@@ -246,8 +246,43 @@ function writeDatabase(db: ServerDatabase): boolean {
   }
 }
 
-function generateCode(): string {
-  return String(Math.floor(100000 + Math.random() * 900000));
+function inviteCodeFor(record: MessRecord | undefined): string | undefined {
+  return (record?.mess as (Mess & { invite_code?: string }) | undefined)?.invite_code;
+}
+
+function findMessIdByInviteCode(db: ServerDatabase, code: string): string | undefined {
+  const indexedId = db.inviteIndex[code];
+  if (indexedId && db.messes[indexedId] && inviteCodeFor(db.messes[indexedId]) === code) {
+    return indexedId;
+  }
+  if (indexedId) delete db.inviteIndex[code];
+
+  const found = Object.entries(db.messes).find(([, record]) => inviteCodeFor(record) === code);
+  if (!found) return undefined;
+  db.inviteIndex[code] = found[0];
+  writeDatabase(db);
+  return found[0];
+}
+
+function reindexMessInvite(db: ServerDatabase, messId: string): void {
+  for (const [code, indexedId] of Object.entries(db.inviteIndex)) {
+    if (indexedId === messId) delete db.inviteIndex[code];
+  }
+  const code = inviteCodeFor(db.messes[messId]);
+  if (code && /^\d{6}$/.test(code)) db.inviteIndex[code] = messId;
+}
+
+function generateCode(db: ServerDatabase): string {
+  const usedCodes = new Set(
+    Object.values(db.messes)
+      .map((record) => inviteCodeFor(record))
+      .filter((code): code is string => !!code),
+  );
+  let code: string;
+  do {
+    code = String(crypto.randomInt(100000, 1000000));
+  } while (usedCodes.has(code));
+  return code;
 }
 
 export function calculateSummary(
@@ -305,19 +340,7 @@ export async function serverLookupMessByCode(code: string) {
   }
 
   const db = readDatabase();
-  let messId = db.inviteIndex[clean];
-  if (!messId || !db.messes[messId]) {
-    for (const [id, record] of Object.entries(db.messes)) {
-      const invite = (record.mess as unknown as { invite_code?: string })?.invite_code;
-      if (invite === clean) {
-        db.inviteIndex[clean] = id;
-        writeDatabase(db);
-        messId = id;
-        break;
-      }
-    }
-  }
-
+  const messId = findMessIdByInviteCode(db, clean);
   if (!messId || !db.messes[messId]) {
     return null;
   }
@@ -363,12 +386,7 @@ export async function serverJoinMessByCode(params: {
   }
 
   const db = readDatabase();
-  let messId = db.inviteIndex[code];
-  if (!messId || !db.messes[messId]) {
-    messId = Object.entries(db.messes).find(
-      ([, record]) => (record.mess as Mess & { invite_code?: string }).invite_code === code,
-    )?.[0];
-  }
+  const messId = findMessIdByInviteCode(db, code);
   const record = messId ? db.messes[messId] : undefined;
   if (!record) throw new Error("No mess found with that invitation code.");
 
@@ -426,7 +444,7 @@ export async function serverCreateMess(params: {
     params.auth?.userId ||
     params.owner_id ||
     `usr_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-  const inviteCode = generateCode();
+  const inviteCode = generateCode(db);
   const todayDate = new Date().toISOString().slice(0, 10);
 
   const newMess: Mess & { invite_code: string } = {
@@ -518,17 +536,11 @@ export async function serverGetWorkspace(params: {
   if (!messId && params.code) {
     const cleanCode = params.code.trim();
     if (!/^\d{6}$/.test(cleanCode)) return null;
-    messId = db.inviteIndex[cleanCode];
+    messId = findMessIdByInviteCode(db, cleanCode);
   }
   if (!messId || !db.messes[messId]) {
     if (params.code) {
-      for (const [id, r] of Object.entries(db.messes)) {
-        const invite = (r.mess as unknown as { invite_code?: string })?.invite_code;
-        if (invite === params.code.trim()) {
-          messId = id;
-          break;
-        }
-      }
+      messId = findMessIdByInviteCode(db, params.code.trim());
     }
   }
 
@@ -695,6 +707,7 @@ export function serverSaveRecord(params: {
     db.messes[params.messId] = record;
   }
   const originalRecord = structuredClone(record);
+  const originalInviteIndex = { ...db.inviteIndex };
 
   // Resolve authorization context
   let auth = params.auth;
@@ -889,12 +902,14 @@ export function serverSaveRecord(params: {
   } else if (params.table === "messes") {
     if (params.action === "update") {
       Object.assign(record.mess, params.payload as Partial<Mess>);
+      reindexMessInvite(db, record.mess.id);
     }
   }
 
   if (!writeDatabase(db)) {
     if (hadRecord) db.messes[record.mess.id] = originalRecord;
     else delete db.messes[record.mess.id];
+    db.inviteIndex = originalInviteIndex;
     setGlobalDatabase(db);
     return { error: "Unable to persist mess changes. Please try again." };
   }
@@ -953,7 +968,7 @@ export async function serverSyncMessRecord(
   }
 
   if (invite) {
-    db.inviteIndex[invite] = messId;
+    reindexMessInvite(db, messId);
   }
   if (!writeDatabase(db)) {
     return { error: "Unable to persist the workspace synchronization. Please try again." };

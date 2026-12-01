@@ -55,8 +55,11 @@ export const loadWorkspace = createServerFn({ method: "POST" })
       throw new Error("No active mess found for your account. Please create or join a mess.");
     }
 
-    const fatalError = results.slice(0, 6).find((r) => r.error)?.error;
+    const fatalError = results.slice(0, 7).find((r) => r.error)?.error;
     if (fatalError) throw new Error(fatalError.message);
+    if (!results[6].data) {
+      throw new Error("The monthly accounting summary could not be loaded.");
+    }
 
     const isAdmin = results[2].data?.role === "admin" || mess.owner_id === context.userId;
     const summary = (results[6].data ?? {
