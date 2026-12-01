@@ -2,6 +2,7 @@
 #include "../repositories/DatabaseManager.h"
 #include "../services/AccountingEngine.h"
 #include "../utils/DateUtils.h"
+#include <algorithm>
 
 namespace mess_manager {
 namespace services {
@@ -34,6 +35,14 @@ std::optional<models::WorkspaceData> WorkspaceService::getWorkspace(
     auto ledger = AccountingEngine::buildLedger(
         members, meals, payments, summary.mealRate, summary.householdShare
     );
+    if (!isAdmin) {
+        ledger.erase(
+            std::remove_if(ledger.begin(), ledger.end(), [&](const models::LedgerRow &row) {
+                return !callerMemberId.has_value() || row.memberId != *callerMemberId;
+            }),
+            ledger.end()
+        );
+    }
 
     models::WorkspaceData data;
     data.mess = *messOpt;

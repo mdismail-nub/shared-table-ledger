@@ -43,6 +43,26 @@ describe("Server storage and 6-digit code member joining", () => {
     expect(workspace?.notifications.length).toBeGreaterThanOrEqual(1);
   });
 
+  it("stops resolving an old invitation code after the admin changes it", async () => {
+    const created = await serverCreateMess({
+      name: "Rotating Code Mess",
+      manager: "Admin",
+    });
+    const nextCode = created.invite_code === "654321" ? "654322" : "654321";
+
+    const updated = serverSaveRecord({
+      messId: created.id,
+      table: "messes",
+      action: "update",
+      payload: { invite_code: nextCode },
+      token: created.token,
+    });
+
+    expect(updated.ok).toBe(true);
+    expect(await serverLookupMessByCode(created.invite_code)).toBeNull();
+    expect((await serverLookupMessByCode(nextCode))?.id).toBe(created.id);
+  });
+
   it("allows admin to add members and send custom notifications", async () => {
     const created = await serverCreateMess({
       name: "Bachelor Haven",

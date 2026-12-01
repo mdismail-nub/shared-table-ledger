@@ -21,14 +21,27 @@ export const Route = createFileRoute("/auth")({
 function AuthPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [mode, setMode] = useState<"signin" | "signup">(() => {
+    if (typeof window === "undefined") return "signin";
+    return new URLSearchParams(window.location.search).get("mode") === "signup"
+      ? "signup"
+      : "signin";
+  });
   const [busy, setBusy] = useState(false);
 
   // Form states
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [name, setName] = useState("");
-  const [messName, setMessName] = useState("");
+  const [name, setName] = useState(() =>
+    typeof window === "undefined"
+      ? ""
+      : (new URLSearchParams(window.location.search).get("name") ?? ""),
+  );
+  const [messName, setMessName] = useState(() =>
+    typeof window === "undefined"
+      ? ""
+      : (new URLSearchParams(window.location.search).get("messName") ?? ""),
+  );
   const [currency, setCurrency] = useState("BDT (৳)");
 
   useEffect(() => {
@@ -71,7 +84,8 @@ function AuthPage() {
         // In production, NEVER silently fall back to local storage
         if (config.isProduction) {
           toast.error(
-            cppRes.error || "Unable to reach the production C++ Drogon backend. Please check backend status."
+            cppRes.error ||
+              "Unable to reach the production C++ Drogon backend. Please check backend status.",
           );
           setBusy(false);
           return;
@@ -138,7 +152,8 @@ function AuthPage() {
         // In production, NEVER silently fall back to local storage
         if (config.isProduction) {
           toast.error(
-            cppRes.error || "Registration failed on the C++ Drogon backend. Please verify backend status."
+            cppRes.error ||
+              "Registration failed on the C++ Drogon backend. Please verify backend status.",
           );
           setBusy(false);
           return;

@@ -79,8 +79,14 @@ function Welcome() {
     }
     setVerifying(true);
     try {
+      const config = cppApi.getConfigStatus();
+      if (config.isProduction && !config.isConfigured) {
+        throw new Error(config.errorMessage || "The invitation service is not configured.");
+      }
+
       // 1. Try C++ Drogon REST Backend first (production architecture)
       if (cppApi.isAvailable()) {
+        let cppError: string | null = null;
         try {
           const cppRes = await cppApi.workspace.previewMess(clean);
           if (cppRes.data && !cppRes.error) {
@@ -92,10 +98,22 @@ function Welcome() {
               address: preview.address,
               currency: preview.currency,
               meal_categories: (preview as unknown as MessLookupResult).meal_categories || [
-                "Rice", "Vegetables", "Fish & meat", "Eggs", "Cooking oil", "Spices", "Other food"
+                "Rice",
+                "Vegetables",
+                "Fish & meat",
+                "Eggs",
+                "Cooking oil",
+                "Spices",
+                "Other food",
               ],
-              household_categories: (preview as unknown as MessLookupResult).household_categories || [
-                "Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"
+              household_categories: (preview as unknown as MessLookupResult)
+                .household_categories || [
+                "Wi-Fi",
+                "Electricity",
+                "Gas",
+                "Water",
+                "Cleaning",
+                "Other household",
               ],
               members: (preview.members || []).map((m) => ({
                 id: m.id,
@@ -116,8 +134,15 @@ function Welcome() {
             setVerifying(false);
             return;
           }
-        } catch {
-          // Fall back to server function / local store
+          cppError = cppRes.error;
+        } catch (err) {
+          cppError = err instanceof Error ? err.message : "The invitation could not be verified.";
+        }
+        if (config.isProduction) {
+          throw new Error(
+            cppError ||
+              "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
+          );
         }
       }
 
@@ -284,6 +309,12 @@ function Welcome() {
           throw new Error("Mess name must be between 2 and 80 characters.");
         if (manager.length < 1 || manager.length > 80) throw new Error("Please enter your name.");
 
+        if (cppApi.isProduction()) {
+          const query = new URLSearchParams({ mode: "signup", name: manager, messName: name });
+          window.location.assign(`/auth?${query.toString()}`);
+          return;
+        }
+
         const res = await createMessFn({
           data: {
             name,
@@ -299,7 +330,7 @@ function Welcome() {
           email: `${manager.toLowerCase().replace(/\s+/g, "")}@mess.local`,
           name: manager,
           messId: res.id,
-          token: `adm_${Date.now()}`,
+          token: res.token,
           createdAt: new Date().toISOString(),
         };
         setAdminSession(session);
@@ -364,7 +395,6 @@ function Welcome() {
         };
         saveStoredMess(res.id, createdRecord);
 
-
         setCreated(res.invite_code);
         setCreatedMess({
           id: res.id,
@@ -392,10 +422,22 @@ function Welcome() {
                   address: preview.address,
                   currency: preview.currency,
                   meal_categories: (preview as unknown as MessLookupResult).meal_categories || [
-                    "Rice", "Vegetables", "Fish & meat", "Eggs", "Cooking oil", "Spices", "Other food"
+                    "Rice",
+                    "Vegetables",
+                    "Fish & meat",
+                    "Eggs",
+                    "Cooking oil",
+                    "Spices",
+                    "Other food",
                   ],
-                  household_categories: (preview as unknown as MessLookupResult).household_categories || [
-                    "Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"
+                  household_categories: (preview as unknown as MessLookupResult)
+                    .household_categories || [
+                    "Wi-Fi",
+                    "Electricity",
+                    "Gas",
+                    "Water",
+                    "Cleaning",
+                    "Other household",
                   ],
                   members: (preview.members || []).map((m) => ({
                     id: m.id,

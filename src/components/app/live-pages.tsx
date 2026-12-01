@@ -96,6 +96,16 @@ function ConfirmDeleteDialog({
   );
 }
 
+function belongsToCurrentUserLedger(
+  row: { id: string },
+  workspace: ReturnType<typeof useWorkspace>,
+) {
+  if (!workspace.userId || row.id === workspace.userId) return true;
+  return workspace.members.some(
+    (member) => member.id === row.id && member.user_id === workspace.userId,
+  );
+}
+
 export function SpendingChart() {
   const w = useWorkspace();
   const data = Object.values(
@@ -288,6 +298,8 @@ export function DashboardPage() {
   const w = useWorkspace();
   const nav = useNavigate();
   const invite = useInviteCode();
+  const inviteCode =
+    invite.data || (w.mess as unknown as { invite_code?: string } | undefined)?.invite_code;
 
   return (
     <div className="space-y-6 sm:space-y-8 min-w-0">
@@ -355,11 +367,17 @@ export function DashboardPage() {
                 variant="outline"
                 size="sm"
                 onClick={async () => {
+                  if (!inviteCode) {
+                    toast.error(
+                      "The current invitation code could not be loaded. Please try again.",
+                    );
+                    return;
+                  }
                   const link = createMessInviteLink({
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "123456",
+                    code: inviteCode,
                     currency: w.mess?.currency,
                     memberCount: w.members.filter((m) => m.status === "active").length,
                     members: w.members,
@@ -376,11 +394,17 @@ export function DashboardPage() {
                 variant="outline"
                 size="sm"
                 onClick={() => {
+                  if (!inviteCode) {
+                    toast.error(
+                      "The current invitation code could not be loaded. Please try again.",
+                    );
+                    return;
+                  }
                   const link = createMessInviteLink({
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "123456",
+                    code: inviteCode,
                     currency: w.mess?.currency,
                     memberCount: w.members.filter((m) => m.status === "active").length,
                     members: w.members,
@@ -464,6 +488,8 @@ export function DashboardPage() {
 export function MembersPage() {
   const w = useWorkspace();
   const invite = useInviteCode();
+  const inviteCode =
+    invite.data || (w.mess as unknown as { invite_code?: string } | undefined)?.invite_code;
   const [q, setQ] = useState("");
   const qc = useQueryClient();
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -526,11 +552,17 @@ export function MembersPage() {
                 variant="outline"
                 size="sm"
                 onClick={async () => {
+                  if (!inviteCode) {
+                    toast.error(
+                      "The current invitation code could not be loaded. Please try again.",
+                    );
+                    return;
+                  }
                   const url = createMessInviteLink({
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "",
+                    code: inviteCode,
                     currency: w.mess?.currency,
                     memberCount: activeCount,
                     members: w.members,
@@ -547,11 +579,17 @@ export function MembersPage() {
                 variant="outline"
                 size="sm"
                 onClick={() => {
+                  if (!inviteCode) {
+                    toast.error(
+                      "The current invitation code could not be loaded. Please try again.",
+                    );
+                    return;
+                  }
                   const url = createMessInviteLink({
                     id: w.mess?.id || "",
                     name: w.mess?.name || "",
                     manager: w.mess?.manager || "",
-                    code: invite.data || (w.mess as unknown as { invite_code?: string })?.invite_code || "",
+                    code: inviteCode,
                     currency: w.mess?.currency,
                     memberCount: activeCount,
                     members: w.members,
@@ -877,11 +915,9 @@ export function MealsPage() {
       <section>
         <h2 className="mb-4 text-lg font-bold">Monthly meal totals</h2>
         {w.ledger
-          .filter(
-            (m) => w.isAdmin || (w.userId ? m.id === w.userId || m.user_id === w.userId : true),
-          )
+          .filter((row) => w.isAdmin || belongsToCurrentUserLedger(row, w))
           .map((m) => (
-              <div key={m.id} className="mb-4">
+            <div key={m.id} className="mb-4">
               <div className="mb-2 flex justify-between text-sm">
                 <span>{m.name}</span>
                 <b>{m.meals} meals</b>
@@ -1108,19 +1144,14 @@ export function ExpensesPage() {
 
 export function AccountsPage() {
   const w = useWorkspace();
-  const filtered = w.ledger.filter((m) =>
-    w.userId ? m.id === w.userId || m.user_id === w.userId : true,
-  );
-  const rows = w.isAdmin ? w.ledger : filtered.length ? filtered : w.ledger;
+  const rows = w.isAdmin ? w.ledger : w.ledger.filter((row) => belongsToCurrentUserLedger(row, w));
 
   return (
     <div className="space-y-6">
       <PageIntro
         title={w.isAdmin ? "Monthly accounts" : "My account"}
         subtitle={monthLabel(w.month)}
-        actions={
-          <ExportDialog rows={rows} month={w.month} label="Statement" />
-        }
+        actions={<ExportDialog rows={rows} month={w.month} label="Statement" />}
       />
 
       <div className="grid gap-3 sm:gap-4 sm:grid-cols-2 min-w-0">
@@ -1206,15 +1237,12 @@ export function ReportsPage() {
         subtitle={monthLabel(w.month)}
         actions={
           <ExportDialog
-              rows={(() => {
-                const filtered = w.ledger.filter((m) =>
-                  w.userId ? m.id === w.userId || m.user_id === w.userId : true,
-                );
-                return w.isAdmin ? w.ledger : filtered.length ? filtered : w.ledger;
-              })()}
-              month={w.month}
-              label="Export"
-            />
+            rows={
+              w.isAdmin ? w.ledger : w.ledger.filter((row) => belongsToCurrentUserLedger(row, w))
+            }
+            month={w.month}
+            label="Export"
+          />
         }
       />
       <SpendingChart />
