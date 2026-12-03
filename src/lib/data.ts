@@ -782,7 +782,49 @@ const storeDb = {
       const messId = payload?.mess_id || admin?.messId || member?.messId;
 
       if (apiClient.isAvailable() && (admin || member)) {
-        if (table === "mess_expenses") {
+        if (table === "mess_expenses" && Array.isArray(payload)) {
+          const itemsData = payload.map((row) => ({
+            date: row.date || today(),
+            type: (row.type as "meal" | "household") || "meal",
+            category: row.category || "General",
+            description: row.description || "",
+            amount: Number(row.amount || 0),
+            member_id: row.member_id || null,
+            method: row.method || "Cash",
+          }));
+          const res = await apiClient.expenses.addBulk(itemsData);
+          if (res.data && !res.error) {
+            const created: Expense[] = itemsData.map((item, idx) => ({
+              id:
+                res.data?.ids?.[idx] ||
+                res.data?.items?.[idx]?.id ||
+                payload[idx]?.id ||
+                `exp_${Date.now()}_${idx}`,
+              ...item,
+              created_at:
+                res.data?.items?.[idx]?.created_at ||
+                payload[idx]?.created_at ||
+                new Date().toISOString(),
+            }));
+            if (messId) {
+              const syncedMonths = new Set<string>();
+              for (let i = created.length - 1; i >= 0; i--) {
+                const added = created[i]!;
+                addExpenseToStore(messId, added);
+                syncedMonths.add(added.date.slice(0, 7));
+              }
+              for (const mKey of syncedMonths) {
+                syncStoreSnapshotToIndexedDB(messId, mKey);
+              }
+            }
+            return { data: created, error: null };
+          }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
+          }
+        }
+
+        if (table === "mess_expenses" && !Array.isArray(payload)) {
           const expenseData = {
             date: payload.date || today(),
             type: (payload.type as "meal" | "household") || "meal",
@@ -810,7 +852,48 @@ const storeDb = {
           }
         }
 
-        if (table === "payments") {
+        if (table === "payments" && Array.isArray(payload)) {
+          const itemsData = payload.map((row) => ({
+            date: row.date || today(),
+            member_id: row.member_id,
+            amount: Number(row.amount || 0),
+            method: row.method || "Cash",
+            reference: row.reference || "",
+          }));
+          const res = await apiClient.payments.recordBulk(itemsData);
+          if (res.data && !res.error) {
+            const created: Payment[] = itemsData.map((item, idx) => ({
+              id:
+                res.data?.ids?.[idx] ||
+                res.data?.items?.[idx]?.id ||
+                payload[idx]?.id ||
+                `pay_${Date.now()}_${idx}`,
+              ...item,
+              kind: payload[idx]?.kind || "Deposit",
+              created_at:
+                res.data?.items?.[idx]?.created_at ||
+                payload[idx]?.created_at ||
+                new Date().toISOString(),
+            }));
+            if (messId) {
+              const syncedMonths = new Set<string>();
+              for (let i = created.length - 1; i >= 0; i--) {
+                const added = created[i]!;
+                addPaymentToStore(messId, added);
+                syncedMonths.add(added.date.slice(0, 7));
+              }
+              for (const mKey of syncedMonths) {
+                syncStoreSnapshotToIndexedDB(messId, mKey);
+              }
+            }
+            return { data: created, error: null };
+          }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
+          }
+        }
+
+        if (table === "payments" && !Array.isArray(payload)) {
           const paymentData = {
             date: payload.date || today(),
             member_id: payload.member_id,
@@ -919,6 +1002,50 @@ const storeDb = {
       }
 
       if (admin && messId) {
+        if (table === "mess_expenses" && Array.isArray(payload)) {
+          const addedList: Expense[] = [];
+          const syncedMonths = new Set<string>();
+          for (const row of payload) {
+            const added = addExpenseToStore(messId, row);
+            addedList.push(added);
+            syncedMonths.add(String(added.date || today()).slice(0, 7));
+          }
+          for (const mKey of syncedMonths) {
+            syncStoreSnapshotToIndexedDB(messId, mKey);
+          }
+          for (const added of addedList) {
+            await queueOfflineMutation({
+              messId,
+              table: "mess_expenses",
+              action: "insert",
+              payload: added,
+            });
+          }
+          return { data: addedList, error: null };
+        }
+
+        if (table === "payments" && Array.isArray(payload)) {
+          const addedList: Payment[] = [];
+          const syncedMonths = new Set<string>();
+          for (const row of payload) {
+            const added = addPaymentToStore(messId, row);
+            addedList.push(added);
+            syncedMonths.add(String(added.date || today()).slice(0, 7));
+          }
+          for (const mKey of syncedMonths) {
+            syncStoreSnapshotToIndexedDB(messId, mKey);
+          }
+          for (const added of addedList) {
+            await queueOfflineMutation({
+              messId,
+              table: "payments",
+              action: "insert",
+              payload: added,
+            });
+          }
+          return { data: addedList, error: null };
+        }
+
         let added: AnyData = null;
         let monthKey = currentMonth();
         if (table === "mess_members") {

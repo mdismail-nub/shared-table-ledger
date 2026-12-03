@@ -936,65 +936,133 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       return jsonResponse(request, expenses);
     }
 
-    if (pathname === "/api/expenses" && method === "POST") {
+    if ((pathname === "/api/expenses" || pathname === "/api/expenses/bulk") && method === "POST") {
       if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
-      const body = await readJsonBody(request);
-      if (!body) return errResponse(request, "Invalid JSON body", 400);
+      const raw = await readJsonAny(request);
+      if (!raw || typeof raw !== "object") return errResponse(request, "Invalid JSON body", 400);
 
-      const type = String(body["type"] ?? "meal");
-      if (type !== "meal" && type !== "household") {
-        return errResponse(request, "Expense type must be either 'meal' or 'household'.", 400);
-      }
-      const amount = Number(body["amount"] ?? 0);
-      if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
-        return errResponse(
-          request,
-          "Amount must be greater than ৳0 and less than ৳10,000,000.",
-          400,
-        );
-      }
-      const category =
-        String(body["category"] ?? "")
-          .trim()
-          .slice(0, 60) || "Other";
-      const description = String(body["description"] ?? "")
-        .trim()
-        .slice(0, 300);
-      const date = String(body["date"] ?? currentDate()).slice(0, 10);
-      if (!isValidDate(date)) {
-        return errResponse(request, "Please provide a valid expense date (YYYY-MM-DD).", 400);
-      }
-      const methodName =
-        String(body["method"] ?? "Cash")
-          .trim()
-          .slice(0, 40) || "Cash";
-      const member_id =
-        typeof body["member_id"] === "string" && body["member_id"].trim()
-          ? body["member_id"].trim()
-          : null;
+      const isBulkEndpoint = pathname === "/api/expenses/bulk";
+      const rawItems = Array.isArray(raw)
+        ? raw
+        : Array.isArray((raw as Record<string, unknown>)["items"])
+          ? ((raw as Record<string, unknown>)["items"] as unknown[])
+          : isBulkEndpoint
+            ? null
+            : [raw];
 
-      if (member_id) {
-        const mem = await dbRepo.getMemberById(member_id);
-        if (!mem || mem.mess_id !== mess.id) {
-          return errResponse(request, "Member does not belong to your mess.", 403);
+      if (!rawItems || rawItems.length === 0) {
+        return errResponse(request, "Please provide at least one expense to save.", 400);
+      }
+      if (rawItems.length > 100) {
+        return errResponse(request, "You can add up to 100 expenses at once.", 400);
+      }
+
+      const isBatch =
+        isBulkEndpoint ||
+        Array.isArray(raw) ||
+        Array.isArray((raw as Record<string, unknown>)["items"]);
+      const nowIso = new Date().toISOString();
+      const validated: Array<{
+        id: string;
+        mess_id: string;
+        date: string;
+        type: "meal" | "household";
+        category: string;
+        description: string;
+        amount: number;
+        member_id: string | null;
+        method: string;
+        created_at: string;
+      }> = [];
+
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const entry = rawItems[idx];
+        if (!entry || typeof entry !== "object") {
+          return errResponse(request, `Expense row #${idx + 1} is invalid.`, 400);
         }
+        const body = entry as Record<string, unknown>;
+        const type = String(body["type"] ?? "meal");
+        if (type !== "meal" && type !== "household") {
+          return errResponse(
+            request,
+            isBatch
+              ? `Row #${idx + 1}: Expense type must be either 'meal' or 'household'.`
+              : "Expense type must be either 'meal' or 'household'.",
+            400,
+          );
+        }
+        const amount = Number(body["amount"] ?? 0);
+        if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
+          return errResponse(
+            request,
+            isBatch
+              ? `Row #${idx + 1}: Amount must be greater than ৳0 and less than ৳10,000,000.`
+              : "Amount must be greater than ৳0 and less than ৳10,000,000.",
+            400,
+          );
+        }
+        const category =
+          String(body["category"] ?? "")
+            .trim()
+            .slice(0, 60) || "Other";
+        const description = String(body["description"] ?? "")
+          .trim()
+          .slice(0, 300);
+        const date = String(body["date"] ?? currentDate()).slice(0, 10);
+        if (!isValidDate(date)) {
+          return errResponse(
+            request,
+            isBatch
+              ? `Row #${idx + 1}: Please provide a valid expense date (YYYY-MM-DD).`
+              : "Please provide a valid expense date (YYYY-MM-DD).",
+            400,
+          );
+        }
+        const methodName =
+          String(body["method"] ?? "Cash")
+            .trim()
+            .slice(0, 40) || "Cash";
+        const member_id =
+          typeof body["member_id"] === "string" && body["member_id"].trim()
+            ? body["member_id"].trim()
+            : null;
+
+        if (member_id) {
+          const mem = await dbRepo.getMemberById(member_id);
+          if (!mem || mem.mess_id !== mess.id) {
+            return errResponse(request, "Member does not belong to your mess.", 403);
+          }
+        }
+
+        validated.push({
+          id: generateUuid(),
+          mess_id: mess.id,
+          date,
+          type,
+          category,
+          description,
+          amount,
+          member_id,
+          method: methodName,
+          created_at: nowIso,
+        });
       }
 
-      const id = generateUuid();
-      await dbRepo.addExpense({
-        id,
-        mess_id: mess.id,
-        date,
-        type,
-        category,
-        description,
-        amount,
-        member_id,
-        method: methodName,
-        created_at: new Date().toISOString(),
-      });
+      if (!isBatch && validated.length === 1) {
+        const single = validated[0]!;
+        await dbRepo.addExpense(single);
+        emitMessEvent(mess.id, "expense-added");
+        return jsonResponse(request, { success: true, id: single.id });
+      }
+
+      await dbRepo.addExpenses(validated);
       emitMessEvent(mess.id, "expense-added");
-      return jsonResponse(request, { success: true, id });
+      return jsonResponse(request, {
+        success: true,
+        count: validated.length,
+        ids: validated.map((e) => e.id),
+        items: validated,
+      });
     }
 
     const expenseIdMatch = pathname.match(/^\/api\/expenses\/([^/]+)$/);
@@ -1075,53 +1143,128 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       return jsonResponse(request, payments);
     }
 
-    if (pathname === "/api/payments" && method === "POST") {
+    if ((pathname === "/api/payments" || pathname === "/api/payments/bulk") && method === "POST") {
       if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
-      const body = await readJsonBody(request);
-      if (!body) return errResponse(request, "Invalid JSON body", 400);
+      const rawBody = await readJsonAny(request);
+      if (!rawBody) return errResponse(request, "Invalid JSON body", 400);
 
-      const member_id = String(body["member_id"] ?? "").trim();
-      const amount = Number(body["amount"] ?? 0);
-      if (!member_id) return errResponse(request, "Member is required.", 400);
-      if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
-        return errResponse(
-          request,
-          "Amount must be greater than ৳0 and less than ৳10,000,000.",
-          400,
-        );
+      const isBatch =
+        pathname === "/api/payments/bulk" ||
+        Array.isArray(rawBody) ||
+        (typeof rawBody === "object" &&
+          rawBody !== null &&
+          Array.isArray((rawBody as Record<string, unknown>)["items"]));
+
+      const rawItems = Array.isArray(rawBody)
+        ? rawBody
+        : typeof rawBody === "object" &&
+            rawBody !== null &&
+            Array.isArray((rawBody as Record<string, unknown>)["items"])
+          ? ((rawBody as Record<string, unknown>)["items"] as unknown[])
+          : [rawBody];
+
+      if (rawItems.length === 0) {
+        return errResponse(request, "Please provide at least one payment.", 400);
       }
-      const member = await dbRepo.getMemberById(member_id);
-      if (!member || member.mess_id !== mess.id) {
-        return errResponse(request, "Member does not belong to your mess.", 403);
+      if (rawItems.length > 100) {
+        return errResponse(request, "You can add up to 100 payments at once.", 400);
       }
 
-      const paymentDate = String(body["date"] ?? currentDate()).slice(0, 10);
-      if (!isValidDate(paymentDate)) {
-        return errResponse(request, "Please provide a valid payment date (YYYY-MM-DD).", 400);
-      }
+      const nowIso = new Date().toISOString();
+      const validated: Array<{
+        id: string;
+        mess_id: string;
+        date: string;
+        member_id: string;
+        amount: number;
+        method: string;
+        kind: string;
+        reference: string;
+        created_at: string;
+      }> = [];
 
-      const id = generateUuid();
-      await dbRepo.addPayment({
-        id,
-        mess_id: mess.id,
-        date: paymentDate,
-        member_id,
-        amount,
-        method:
-          String(body["method"] ?? "Cash")
+      const memberCache = new Map<string, boolean>();
+
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const entry = rawItems[idx];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          return errResponse(request, `Row #${idx + 1}: Invalid payment payload.`, 400);
+        }
+        const body = entry as Record<string, unknown>;
+        const member_id = String(body["member_id"] ?? "").trim();
+        const amount = Number(body["amount"] ?? 0);
+        if (!member_id) {
+          return errResponse(
+            request,
+            isBatch ? `Row #${idx + 1}: Member is required.` : "Member is required.",
+            400,
+          );
+        }
+        if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
+          return errResponse(
+            request,
+            isBatch
+              ? `Row #${idx + 1}: Amount must be greater than ৳0 and less than ৳10,000,000.`
+              : "Amount must be greater than ৳0 and less than ৳10,000,000.",
+            400,
+          );
+        }
+
+        if (!memberCache.has(member_id)) {
+          const member = await dbRepo.getMemberById(member_id);
+          memberCache.set(member_id, Boolean(member && member.mess_id === mess.id));
+        }
+        if (!memberCache.get(member_id)) {
+          return errResponse(request, "Member does not belong to your mess.", 403);
+        }
+
+        const paymentDate = String(body["date"] ?? currentDate()).slice(0, 10);
+        if (!isValidDate(paymentDate)) {
+          return errResponse(
+            request,
+            isBatch
+              ? `Row #${idx + 1}: Please provide a valid payment date (YYYY-MM-DD).`
+              : "Please provide a valid payment date (YYYY-MM-DD).",
+            400,
+          );
+        }
+
+        validated.push({
+          id: generateUuid(),
+          mess_id: mess.id,
+          date: paymentDate,
+          member_id,
+          amount,
+          method:
+            String(body["method"] ?? "Cash")
+              .trim()
+              .slice(0, 40) || "Cash",
+          kind:
+            String(body["kind"] ?? "Deposit")
+              .trim()
+              .slice(0, 30) || "Deposit",
+          reference: String(body["reference"] ?? "")
             .trim()
-            .slice(0, 40) || "Cash",
-        kind:
-          String(body["kind"] ?? "Deposit")
-            .trim()
-            .slice(0, 30) || "Deposit",
-        reference: String(body["reference"] ?? "")
-          .trim()
-          .slice(0, 100),
-        created_at: new Date().toISOString(),
-      });
+            .slice(0, 100),
+          created_at: nowIso,
+        });
+      }
+
+      if (!isBatch && validated.length === 1) {
+        const single = validated[0]!;
+        await dbRepo.addPayment(single);
+        emitMessEvent(mess.id, "payment-added");
+        return jsonResponse(request, { success: true, id: single.id });
+      }
+
+      await dbRepo.addPayments(validated);
       emitMessEvent(mess.id, "payment-added");
-      return jsonResponse(request, { success: true, id });
+      return jsonResponse(request, {
+        success: true,
+        count: validated.length,
+        ids: validated.map((p) => p.id),
+        items: validated,
+      });
     }
 
     const paymentIdMatch = pathname.match(/^\/api\/payments\/([^/]+)$/);

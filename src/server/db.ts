@@ -987,6 +987,28 @@ export const dbRepo = {
     return expense;
   },
 
+  async addExpenses(expenses: DbExpense[]): Promise<DbExpense[]> {
+    if (expenses.length === 0) return [];
+    const sql = await getSql();
+    if (sql) {
+      await sql.begin(async (tx) => {
+        for (const expense of expenses) {
+          await tx`
+            INSERT INTO mess_expenses (id, mess_id, date, type, category, description, amount, member_id, method)
+            VALUES (${expense.id}, ${expense.mess_id}, ${expense.date}, ${expense.type}, ${expense.category}, ${expense.description}, ${expense.amount}, ${expense.member_id}, ${expense.method})
+          `;
+        }
+      });
+      return expenses;
+    }
+    const store = readLocalStore();
+    for (let i = expenses.length - 1; i >= 0; i--) {
+      store.expenses.unshift(expenses[i]!);
+    }
+    writeLocalStore(store);
+    return expenses;
+  },
+
   async updateExpense(expense: DbExpense): Promise<void> {
     const sql = await getSql();
     if (sql) {
@@ -1088,6 +1110,28 @@ export const dbRepo = {
     store.payments.unshift(payment);
     writeLocalStore(store);
     return payment;
+  },
+
+  async addPayments(payments: DbPayment[]): Promise<DbPayment[]> {
+    if (payments.length === 0) return [];
+    const sql = await getSql();
+    if (sql) {
+      await sql.begin(async (tx) => {
+        for (const payment of payments) {
+          await tx`
+            INSERT INTO payments (id, mess_id, date, member_id, amount, method, kind, reference)
+            VALUES (${payment.id}, ${payment.mess_id}, ${payment.date}, ${payment.member_id}, ${payment.amount}, ${payment.method}, ${payment.kind}, ${payment.reference})
+          `;
+        }
+      });
+      return payments;
+    }
+    const store = readLocalStore();
+    for (let i = payments.length - 1; i >= 0; i--) {
+      store.payments.unshift(payments[i]!);
+    }
+    writeLocalStore(store);
+    return payments;
   },
 
   async deletePayment(id: string): Promise<void> {

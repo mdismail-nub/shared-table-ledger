@@ -353,6 +353,25 @@ export const apiClient = {
         body: JSON.stringify(expense),
       });
     },
+    async addBulk(
+      items: Array<{
+        date: string;
+        type: "meal" | "household";
+        category: string;
+        description?: string;
+        amount: number;
+        member_id?: string | null;
+        method?: string;
+      }>,
+    ) {
+      return request<{ success: boolean; count: number; ids: string[]; items?: Expense[] }>(
+        "/api/expenses/bulk",
+        {
+          method: "POST",
+          body: JSON.stringify({ items }),
+        },
+      );
+    },
     async update(
       id: string,
       expense: {
@@ -394,6 +413,25 @@ export const apiClient = {
       return request<{ success: boolean; id: string }>("/api/payments", {
         method: "POST",
         body: JSON.stringify(payment),
+      });
+    },
+    async recordBulk(
+      payments: Array<{
+        date: string;
+        member_id: string;
+        amount: number;
+        method?: string;
+        reference?: string;
+      }>,
+    ) {
+      return request<{
+        success: boolean;
+        count: number;
+        ids: string[];
+        items?: Payment[];
+      }>("/api/payments/bulk", {
+        method: "POST",
+        body: JSON.stringify({ items: payments }),
       });
     },
     async delete(id: string) {

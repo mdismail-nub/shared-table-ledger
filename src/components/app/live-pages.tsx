@@ -51,6 +51,11 @@ import {
   Megaphone,
   Share2,
   MessageSquare,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  Sparkles,
+  CheckCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ExportDialog } from "@/components/app/export-dialog";
@@ -316,6 +321,30 @@ export function DashboardPage() {
       : rawMessInviteCode || invite.data;
   const hasSavedMemberId = Boolean(w.myMemberId || getMemberSession()?.memberId);
 
+  const qc = useQueryClient();
+  const [verifyingAll, setVerifyingAll] = useState(false);
+  const pendingMembers = w.members.filter((m) => m.status === "new");
+
+  const handleQuickVerify = async (memberIds: string[]) => {
+    if (!memberIds.length || verifyingAll) return;
+    setVerifyingAll(true);
+    try {
+      for (const id of memberIds) {
+        const res = await db.from("mess_members").update({ status: "active" }).eq("id", id);
+        if (res?.error) throw new Error(res.error.message);
+      }
+      await qc.invalidateQueries();
+      broadcastWorkspaceSync(w.mess?.id);
+      toast.success(
+        memberIds.length === 1 ? "Member verified" : `${memberIds.length} members verified`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not verify member(s).");
+    } finally {
+      setVerifyingAll(false);
+    }
+  };
+
   return (
     <div className="space-y-6 sm:space-y-8 min-w-0">
       <section className="relative overflow-hidden rounded-2xl sm:rounded-3xl bg-primary-soft p-4 sm:p-6 lg:p-8 min-w-0">
@@ -333,6 +362,10 @@ export function DashboardPage() {
             <>
               <LiveDialog kind="expense" />
               <LiveDialog kind="payment" />
+              <Button variant="outline" onClick={() => nav({ to: "/meals" })}>
+                <UtensilsCrossed />
+                Log meals
+              </Button>
               <SendNotificationDialog />
             </>
           ) : w.own?.status === "active" ? (
@@ -345,6 +378,44 @@ export function DashboardPage() {
           ) : null}
         </div>
       </section>
+
+      {w.isAdmin && pendingMembers.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-cyan/30 bg-cyan-soft/40 p-4 text-xs sm:text-sm">
+          <div className="flex items-center gap-2 font-medium text-foreground">
+            <CheckCircle className="h-4 w-4 text-primary shrink-0" />
+            <span>
+              {pendingMembers.length}{" "}
+              {pendingMembers.length === 1 ? "member waiting" : "members waiting"} for verification:{" "}
+              <strong>{pendingMembers.map((m) => m.name).join(", ")}</strong>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingMembers.length === 1 ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={verifyingAll}
+                onClick={() => void handleQuickVerify([pendingMembers[0]!.id])}
+                className="h-8 gap-1.5 bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-700"
+              >
+                <CheckCircle className="h-3.5 w-3.5" />
+                Verify {pendingMembers[0]!.name}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={verifyingAll}
+                onClick={() => void handleQuickVerify(pendingMembers.map((m) => m.id))}
+                className="h-8 gap-1.5 bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-700"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                Verify all ({pendingMembers.length})
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {!w.isAdmin && w.own?.status === "new" && (
         <div
@@ -552,7 +623,31 @@ export function MembersPage() {
   };
 
   const activeCount = w.members.filter((m) => m.status === "active").length;
-  const newJoinCount = w.members.filter((m) => m.status === "new").length;
+  const pendingMembers = w.members.filter((m) => m.status === "new");
+  const newJoinCount = pendingMembers.length;
+  const [verifyingAll, setVerifyingAll] = useState(false);
+
+  const verifyAllPending = async () => {
+    if (!pendingMembers.length || verifyingAll) return;
+    setVerifyingAll(true);
+    try {
+      for (const m of pendingMembers) {
+        const res = await db.from("mess_members").update({ status: "active" }).eq("id", m.id);
+        if (res?.error) throw new Error(res.error.message);
+      }
+      await qc.invalidateQueries();
+      broadcastWorkspaceSync(w.mess?.id);
+      toast.success(
+        pendingMembers.length === 1
+          ? `${pendingMembers[0]!.name} verified`
+          : `All ${pendingMembers.length} pending members verified`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to verify members.");
+    } finally {
+      setVerifyingAll(false);
+    }
+  };
 
   return (
     <>
@@ -570,6 +665,18 @@ export function MembersPage() {
               click <strong>Verify</strong> to approve them and enable messaging.
             </span>
           </div>
+          {newJoinCount > 1 && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={verifyingAll || save.isPending}
+              onClick={() => void verifyAllPending()}
+              className="h-8 gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              Verify all ({newJoinCount})
+            </Button>
+          )}
         </div>
       )}
       {w.isAdmin && (
@@ -769,9 +876,17 @@ export function MembersPage() {
   );
 }
 
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  if (!y || !m || !d) return isoDate;
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
 export function MealsPage() {
   const w = useWorkspace();
   const { setMonth } = useMonth();
+  const qc = useQueryClient();
   const pendingIds = usePendingEntities();
   const minDate = `${w.month}-01`;
 
@@ -781,6 +896,7 @@ export function MealsPage() {
   const [draft, setDraft] = useState<
     Record<string, { breakfast: number; lunch: number; dinner: number }>
   >({});
+  const [isQuickSaving, setIsQuickSaving] = useState(false);
   const slots = ["breakfast", "lunch", "dinner"] as const;
 
   useEffect(() => {
@@ -792,8 +908,7 @@ export function MealsPage() {
 
   const visible = w.members.filter((m) => m.status === "active");
 
-  const row = (id: string) =>
-    draft[id] ??
+  const savedRow = (id: string) =>
     w.meals.find(
       (m: { member_id: string; date: string }) => m.member_id === id && m.date === activeDay,
     ) ?? {
@@ -801,6 +916,37 @@ export function MealsPage() {
       lunch: 0,
       dinner: 0,
     };
+
+  const row = (id: string) => draft[id] ?? savedRow(id);
+
+  const dayTotals = visible.reduce(
+    (acc, m) => {
+      const r = row(m.id);
+      acc.breakfast += Number(r.breakfast) || 0;
+      acc.lunch += Number(r.lunch) || 0;
+      acc.dinner += Number(r.dinner) || 0;
+      return acc;
+    },
+    { breakfast: 0, lunch: 0, dinner: 0 },
+  );
+  const dayTotalMeals = dayTotals.breakfast + dayTotals.lunch + dayTotals.dinner;
+
+  const hasUnsavedDraft = Object.keys(draft).some((id) => {
+    const d = draft[id];
+    if (!d) return false;
+    const s = savedRow(id);
+    return d.breakfast !== s.breakfast || d.lunch !== s.lunch || d.dinner !== s.dinner;
+  });
+
+  const navigateDay = (nextDay: string) => {
+    if (!nextDay) return;
+    const nextMonth = nextDay.slice(0, 7);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(nextDay) && nextMonth !== w.month) {
+      setMonth(nextMonth);
+    }
+    setDay(nextDay);
+    setDraft({});
+  };
 
   const save = useSave(async () => {
     if (!visible.length) return { error: null };
@@ -814,39 +960,225 @@ export function MealsPage() {
         dinner: Math.max(0, Math.min(10, Number(r.dinner) || 0)),
       };
     });
-    return await db.from("mess_meals").upsert(payload, { onConflict: "member_id,date" });
+    const res = await db.from("mess_meals").upsert(payload, { onConflict: "member_id,date" });
+    if (!res?.error) {
+      setDraft({});
+    }
+    return res;
   }, "Meals saved");
+
+  const applyQuickMeals = async (
+    buildMemberMeals: (mId: string) => { breakfast: number; lunch: number; dinner: number },
+    successMessage: string,
+  ) => {
+    if (!visible.length || isQuickSaving || save.isPending) return;
+    const nextDraft: Record<string, { breakfast: number; lunch: number; dinner: number }> = {};
+    const payload = visible.map((m) => {
+      const next = buildMemberMeals(m.id);
+      nextDraft[m.id] = next;
+      return {
+        member_id: m.id,
+        date: activeDay,
+        breakfast: Math.max(0, Math.min(10, Number(next.breakfast) || 0)),
+        lunch: Math.max(0, Math.min(10, Number(next.lunch) || 0)),
+        dinner: Math.max(0, Math.min(10, Number(next.dinner) || 0)),
+      };
+    });
+    setDraft(nextDraft);
+    setIsQuickSaving(true);
+    try {
+      const res = await db.from("mess_meals").upsert(payload, { onConflict: "member_id,date" });
+      if (res?.error) throw new Error(res.error.message);
+      setDraft({});
+      toast.success(successMessage);
+      await qc.invalidateQueries();
+      broadcastWorkspaceSync(w.mess?.id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save quick meals.");
+    } finally {
+      setIsQuickSaving(false);
+    }
+  };
+
+  const handleSlotForAll = (slot: "breakfast" | "lunch" | "dinner") => {
+    const label = slot.charAt(0).toUpperCase() + slot.slice(1);
+    void applyQuickMeals(
+      (id) => ({ ...row(id), [slot]: 1 }),
+      `${label} counted as 1 for all ${visible.length} active members`,
+    );
+  };
+
+  const handleFullDayForAll = () => {
+    void applyQuickMeals(
+      () => ({ breakfast: 1, lunch: 1, dinner: 1 }),
+      `Breakfast, lunch, and dinner set to 1 for all ${visible.length} active members`,
+    );
+  };
+
+  const handleCopyYesterday = () => {
+    const yesterday = shiftIsoDate(activeDay, -1);
+    const yesterdayRecords = w.meals.filter((m) => m.date === yesterday);
+    if (yesterdayRecords.length === 0) {
+      toast.error(`No saved meals found for ${yesterday} in this month.`);
+      return;
+    }
+    void applyQuickMeals((id) => {
+      const prev = yesterdayRecords.find((m) => m.member_id === id);
+      return {
+        breakfast: Number(prev?.breakfast ?? 0),
+        lunch: Number(prev?.lunch ?? 0),
+        dinner: Number(prev?.dinner ?? 0),
+      };
+    }, `Copied meals from ${yesterday}`);
+  };
+
+  const handleResetDay = () => {
+    void applyQuickMeals(
+      () => ({ breakfast: 0, lunch: 0, dinner: 0 }),
+      `Reset all meals to 0 for ${activeDay}`,
+    );
+  };
 
   return (
     <div className="space-y-6">
       <PageIntro title={w.isAdmin ? "Daily meals" : "My meals"} subtitle={monthLabel(w.month)} />
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Input
-          aria-label="Meal date"
-          type="date"
-          value={activeDay}
-          onChange={(e) => {
-            const nextDay = e.target.value;
-            if (!nextDay) return;
-            const nextMonth = nextDay.slice(0, 7);
-            if (/^\d{4}-\d{2}-\d{2}$/.test(nextDay) && nextMonth !== w.month) {
-              setMonth(nextMonth);
-            }
-            setDay(nextDay);
-            setDraft({});
-          }}
-          className="w-44 bg-card"
-        />
-        {w.isAdmin && (
+        <div className="flex items-center gap-1.5">
           <Button
-            disabled={save.isPending || !visible.length}
-            onClick={() => save.mutate(undefined)}
+            type="button"
+            variant="outline"
+            size="icon"
+            aria-label="Previous day"
+            title="Previous day"
+            onClick={() => navigateDay(shiftIsoDate(activeDay, -1))}
+            className="h-10 w-10 bg-card"
           >
-            <Save />
-            Save meals
+            <ChevronLeft className="h-4 w-4" />
           </Button>
-        )}
+          <Input
+            aria-label="Meal date"
+            type="date"
+            value={activeDay}
+            onChange={(e) => navigateDay(e.target.value)}
+            className="w-40 sm:w-44 bg-card"
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            aria-label="Next day"
+            title="Next day"
+            onClick={() => navigateDay(shiftIsoDate(activeDay, 1))}
+            className="h-10 w-10 bg-card"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-xl border bg-card px-3 py-1.5 text-xs font-semibold text-muted-foreground">
+            Day total: <strong className="text-foreground">{dayTotalMeals}</strong>{" "}
+            <span className="hidden sm:inline">
+              (B: {dayTotals.breakfast} · L: {dayTotals.lunch} · D: {dayTotals.dinner})
+            </span>
+          </span>
+          {w.isAdmin && hasUnsavedDraft && (
+            <span className="rounded-xl bg-amber-500/15 px-2.5 py-1 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+              Unsaved edits
+            </span>
+          )}
+          {w.isAdmin && (
+            <Button
+              disabled={save.isPending || isQuickSaving || !visible.length}
+              onClick={() => save.mutate(undefined)}
+            >
+              <Save />
+              Save meals
+            </Button>
+          )}
+        </div>
       </div>
+
+      {w.isAdmin && visible.length > 0 && (
+        <div className="rounded-2xl border bg-card p-3 sm:p-4 space-y-2.5 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+              Quick meal additions ({visible.length} active members)
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              1 click sets 1 meal per member & saves · Tap any count to toggle 0/1
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isQuickSaving || save.isPending}
+              onClick={() => handleSlotForAll("breakfast")}
+              className="h-8 gap-1.5 text-xs font-semibold bg-background hover:border-primary hover:bg-primary-soft/50"
+            >
+              <UtensilsCrossed className="h-3.5 w-3.5 text-primary" />
+              Breakfast for all
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isQuickSaving || save.isPending}
+              onClick={() => handleSlotForAll("lunch")}
+              className="h-8 gap-1.5 text-xs font-semibold bg-background hover:border-primary hover:bg-primary-soft/50"
+            >
+              <UtensilsCrossed className="h-3.5 w-3.5 text-primary" />
+              Lunch for all
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isQuickSaving || save.isPending}
+              onClick={() => handleSlotForAll("dinner")}
+              className="h-8 gap-1.5 text-xs font-semibold bg-background hover:border-primary hover:bg-primary-soft/50"
+            >
+              <UtensilsCrossed className="h-3.5 w-3.5 text-primary" />
+              Dinner for all
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isQuickSaving || save.isPending}
+              onClick={handleFullDayForAll}
+              className="h-8 gap-1.5 text-xs font-semibold bg-background hover:border-primary hover:bg-primary-soft/50"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-primary" />
+              All 3 for all
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={isQuickSaving || save.isPending}
+              onClick={handleCopyYesterday}
+              className="h-8 gap-1.5 text-xs font-semibold"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Copy yesterday
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={isQuickSaving || save.isPending || dayTotalMeals === 0}
+              onClick={handleResetDay}
+              className="h-8 gap-1.5 text-xs font-semibold text-muted-foreground hover:text-destructive"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset day
+            </Button>
+          </div>
+        </div>
+      )}
 
       {!w.isAdmin && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-primary/25 bg-primary/5 p-3.5 sm:p-4 min-w-0">
@@ -925,9 +1257,26 @@ export function MealsPage() {
                       <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
                     </Button>
                   )}
-                  <span className="w-6 sm:w-8 text-center text-xs sm:text-sm font-bold">
-                    {row(m.id)[k]}
-                  </span>
+                  {w.isAdmin ? (
+                    <button
+                      type="button"
+                      aria-label={`Toggle ${k} for ${m.name}`}
+                      title="Click to toggle 0 / 1"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          [m.id]: { ...row(m.id), [k]: row(m.id)[k] > 0 ? 0 : 1 },
+                        })
+                      }
+                      className="w-6 sm:w-8 rounded-md py-0.5 text-center text-xs sm:text-sm font-bold transition hover:bg-primary-soft/60"
+                    >
+                      {row(m.id)[k]}
+                    </button>
+                  ) : (
+                    <span className="w-6 sm:w-8 text-center text-xs sm:text-sm font-bold">
+                      {row(m.id)[k]}
+                    </span>
+                  )}
                   {w.isAdmin && (
                     <Button
                       size="icon"
@@ -1091,9 +1440,11 @@ export function PaymentsPage() {
 
 export function ExpensesPage() {
   const w = useWorkspace();
+  const qc = useQueryClient();
   const pendingIds = usePendingEntities();
   const [q, setQ] = useState("");
   const [type, setType] = useState("all");
+  const [repeatingId, setRepeatingId] = useState<string | null>(null);
   const save = useSave(
     async (id: string) => await db.from("mess_expenses").delete().eq("id", id),
     "Expense removed",
@@ -1104,6 +1455,43 @@ export function ExpensesPage() {
       (type === "all" || e.type === type) &&
       (e.category + (e.description || "")).toLowerCase().includes(q.toLowerCase()),
   );
+  const filteredTotal = list.reduce(
+    (sum: number, e: { amount: number | string }) => sum + Number(e.amount || 0),
+    0,
+  );
+
+  const handleRepeatExpense = async (e: {
+    id: string;
+    type: string;
+    category: string;
+    description?: string;
+    amount: number | string;
+    method: string;
+  }) => {
+    if (repeatingId) return;
+    setRepeatingId(e.id);
+    try {
+      const targetDate = today().startsWith(w.month) ? today() : `${w.month}-01`;
+      const res = await db.from("mess_expenses").insert({
+        date: targetDate,
+        type: e.type === "household" ? "household" : "meal",
+        category: e.category,
+        description: e.description || "",
+        amount: Number(e.amount),
+        method: e.method || "Cash",
+      });
+      if (res?.error) throw new Error(res.error.message);
+      await qc.invalidateQueries();
+      broadcastWorkspaceSync(w.mess?.id);
+      toast.success(
+        `Repeated ${e.description || e.category} (৳${Number(e.amount).toLocaleString("en-IN")})`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not repeat expense.");
+    } finally {
+      setRepeatingId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1127,7 +1515,7 @@ export function ExpensesPage() {
         />
       </div>
 
-      <div className="flex flex-col gap-3 sm:flex-row">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
         <div className="flex gap-1">
           {["all", "meal", "household"].map((t) => (
             <Button
@@ -1145,8 +1533,12 @@ export function ExpensesPage() {
           placeholder="Search expenses…"
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          className="bg-card"
+          className="bg-card flex-1"
         />
+        <span className="shrink-0 rounded-xl border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground">
+          Showing {list.length}:{" "}
+          <strong className="text-foreground">৳{filteredTotal.toLocaleString("en-IN")}</strong>
+        </span>
       </div>
 
       {list.length ? (
@@ -1193,6 +1585,17 @@ export function ExpensesPage() {
                 </b>
                 {w.isAdmin && (
                   <div className="flex items-center gap-1 shrink-0">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`Repeat ${e.description || e.category}`}
+                      title="Repeat expense for today"
+                      disabled={repeatingId === e.id}
+                      onClick={() => void handleRepeatExpense(e)}
+                    >
+                      <Copy className="h-4 w-4 text-muted-foreground hover:text-foreground" />
+                    </Button>
                     <EditExpenseDialog expense={e} />
                     <ConfirmDeleteDialog
                       title="Remove Expense Record?"
@@ -1222,12 +1625,49 @@ export function AccountsPage() {
   const w = useWorkspace();
   const rows = w.isAdmin ? w.ledger : w.ledger.filter((row) => belongsToCurrentUserLedger(row, w));
 
+  const handleCopySummary = async () => {
+    const lines = [
+      `${w.mess?.name ?? "Mess"} — ${monthLabel(w.month)}`,
+      `Meal rate: ৳${w.rate.toFixed(2)} (${w.summary.total_meals} meals) · Household share: ৳${w.shared.toFixed(2)}`,
+      "",
+      ...rows.map((m) => {
+        const status =
+          m.balance < -0.01
+            ? `Due ৳${Math.abs(m.balance).toFixed(0)}`
+            : m.balance > 0.01
+              ? `Credit ৳${m.balance.toFixed(0)}`
+              : "Settled";
+        return `${m.name}: ${m.meals} meals · Total ৳${m.due.toFixed(0)} · Paid ৳${m.deposits.toFixed(0)} · ${status}`;
+      }),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      toast.success("Monthly summary copied");
+    } catch {
+      toast.error("Could not copy summary to clipboard.");
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageIntro
         title={w.isAdmin ? "Monthly accounts" : "My account"}
         subtitle={monthLabel(w.month)}
-        actions={<ExportDialog rows={rows} month={w.month} label="Statement" />}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleCopySummary()}
+              className="gap-1.5"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Copy summary
+            </Button>
+            <ExportDialog rows={rows} month={w.month} label="Statement" />
+          </div>
+        }
       />
 
       <div className="grid gap-3 sm:gap-4 sm:grid-cols-2 min-w-0">
@@ -1253,40 +1693,66 @@ export function AccountsPage() {
       </div>
 
       <div className="grid gap-3 sm:gap-4 lg:grid-cols-2 min-w-0">
-        {rows.map((m) => (
-          <article key={m.id} className="rounded-2xl border bg-card p-4 sm:p-5 min-w-0 shadow-xs">
-            <div className="flex items-center justify-between gap-2.5 min-w-0">
-              <div className="flex min-w-0 items-center gap-2.5 flex-1">
-                <Avatar name={m.name} size="sm" />
-                <h2 className="truncate font-bold text-sm sm:text-base text-foreground">
-                  {m.name}
-                </h2>
-              </div>
-              <Money value={m.balance} signed className="shrink-0 text-sm sm:text-base font-bold" />
-            </div>
-            <dl className="mt-4 space-y-2.5 sm:mt-5 sm:space-y-3">
-              {[
-                ["Meals", String(m.meals)],
-                ["Meal cost", `৳${m.mealCost.toFixed(2)}`],
-                ["Shared bills", `৳${m.shared.toFixed(2)}`],
-                ["Total charges", `৳${m.due.toFixed(2)}`],
-                ["Paid", `৳${m.deposits.toFixed(2)}`],
-              ].map(([k, v], i, arr) => (
-                <div
-                  key={k}
-                  className={`flex justify-between text-xs sm:text-sm ${
-                    i < arr.length - 1
-                      ? "border-b pb-1.5 sm:pb-2"
-                      : "pt-1 font-semibold text-foreground"
-                  }`}
-                >
-                  <dt className="text-muted-foreground">{k}</dt>
-                  <dd className="font-semibold">{v}</dd>
+        {rows.map((m) => {
+          const dueRounded = m.balance < -0.01 ? Math.round(Math.abs(m.balance) * 100) / 100 : 0;
+          return (
+            <article key={m.id} className="rounded-2xl border bg-card p-4 sm:p-5 min-w-0 shadow-xs">
+              <div className="flex items-center justify-between gap-2.5 min-w-0">
+                <div className="flex min-w-0 items-center gap-2.5 flex-1">
+                  <Avatar name={m.name} size="sm" />
+                  <h2 className="truncate font-bold text-sm sm:text-base text-foreground">
+                    {m.name}
+                  </h2>
                 </div>
-              ))}
-            </dl>
-          </article>
-        ))}
+                <Money
+                  value={m.balance}
+                  signed
+                  className="shrink-0 text-sm sm:text-base font-bold"
+                />
+              </div>
+              <dl className="mt-4 space-y-2.5 sm:mt-5 sm:space-y-3">
+                {[
+                  ["Meals", String(m.meals)],
+                  ["Meal cost", `৳${m.mealCost.toFixed(2)}`],
+                  ["Shared bills", `৳${m.shared.toFixed(2)}`],
+                  ["Total charges", `৳${m.due.toFixed(2)}`],
+                  ["Paid", `৳${m.deposits.toFixed(2)}`],
+                ].map(([k, v], i, arr) => (
+                  <div
+                    key={k}
+                    className={`flex justify-between text-xs sm:text-sm ${
+                      i < arr.length - 1
+                        ? "border-b pb-1.5 sm:pb-2"
+                        : "pt-1 font-semibold text-foreground"
+                    }`}
+                  >
+                    <dt className="text-muted-foreground">{k}</dt>
+                    <dd className="font-semibold">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+              {w.isAdmin && dueRounded > 0 && (
+                <div className="mt-4 border-t pt-3 flex justify-end">
+                  <LiveDialog
+                    kind="payment"
+                    defaultMemberId={m.id}
+                    defaultAmount={dueRounded}
+                    trigger={
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8 gap-1.5 text-xs font-semibold"
+                      >
+                        <Wallet className="h-3.5 w-3.5 text-primary" />
+                        Collect ৳{dueRounded.toLocaleString("en-IN")}
+                      </Button>
+                    }
+                  />
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
     </div>
   );
