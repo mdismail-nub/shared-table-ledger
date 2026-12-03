@@ -28,17 +28,14 @@ export function isProductionDeployment(): boolean {
 export function getCppBackendUrl(): string | null {
   const envUrl =
     (typeof import.meta !== "undefined" &&
-      ((import.meta.env as Record<string, string | undefined>)?.["VITE_API_URL"] ||
-        (import.meta.env as Record<string, string | undefined>)?.["VITE_CPP_API_URL"])) ||
-    (typeof process !== "undefined" &&
-      (process.env?.["VITE_API_URL"] || process.env?.["VITE_CPP_API_URL"])) ||
-    (isBrowser && (window as unknown as { __CPP_API_URL__?: string }).__CPP_API_URL__);
+      (import.meta.env as Record<string, string | undefined>)?.["VITE_API_URL"]) ||
+    (typeof process !== "undefined" && process.env?.["VITE_API_URL"]);
 
   if (envUrl) {
     return envUrl.replace(/\/+$/, "");
   }
 
-  // Same-origin TypeScript REST API served by Nitro/TanStack Start (/api/*)
+  // Same-origin TypeScript REST API served by Vercel / Nitro (/api/*)
   if (isBrowser) {
     return "";
   }
