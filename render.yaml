@@ -1,11 +1,11 @@
 # Render Infrastructure Blueprint for Shared Table Ledger
-# Provisions both PostgreSQL and C++ Drogon Web Service in one click
+# Provisions both PostgreSQL and TypeScript/Node.js API Service
 
 services:
   - type: web
     name: shared-table-ledger-api
     runtime: docker
-    dockerfilePath: ./backend-cpp/Dockerfile
+    dockerfilePath: ./Dockerfile.api
     dockerContext: .
     plan: free
     region: singapore

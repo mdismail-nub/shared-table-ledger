@@ -1,0 +1,1069 @@
+import { buildLedger, mealRate } from "../lib/accounting.ts";
+import {
+  createJwtToken,
+  generateInviteCode,
+  generateSecureToken,
+  generateUuid,
+  sha256,
+  verifyJwtToken,
+  type JwtClaims,
+} from "./auth-crypto.ts";
+import { dbRepo, isPostgresConfigured, type DbMess } from "./db.ts";
+
+const startedAt = Date.now();
+
+function corsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get("origin");
+  return {
+    "Access-Control-Allow-Origin": origin || "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization, X-Guest-Token, X-Requested-With, Accept",
+    ...(origin ? { "Access-Control-Allow-Credentials": "true" } : {}),
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function jsonResponse(
+  request: Request,
+  body: unknown,
+  status = 200,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...corsHeaders(request),
+    },
+  });
+}
+
+function errResponse(
+  request: Request,
+  message: string,
+  status = 400,
+): Response {
+  return jsonResponse(request, { error: message }, status);
+}
+
+function currentMonth(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function currentDate(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function isValidMonth(month: string): boolean {
+  return /^\d{4}-\d{2}$/.test(month);
+}
+
+function extractToken(request: Request): string | null {
+  const auth = request.headers.get("authorization");
+  if (auth && auth.startsWith("Bearer ")) {
+    const t = auth.slice(7).trim();
+    if (t) return t;
+  }
+  const guest = request.headers.get("x-guest-token");
+  if (guest && guest.trim()) {
+    return guest.trim();
+  }
+  return null;
+}
+
+async function authenticate(request: Request): Promise<JwtClaims | null> {
+  const token = extractToken(request);
+  if (!token) return null;
+
+  const jwtClaims = verifyJwtToken(token);
+  if (jwtClaims) return jwtClaims;
+
+  const guest = await dbRepo.getGuestSession(token);
+  if (guest) {
+    return {
+      userId: guest.token,
+      role: guest.role,
+      messId: guest.mess_id,
+      memberId: guest.member_id ?? undefined,
+      issuedAt: Math.floor(Date.now() / 1000),
+      expiresAt: guest.expires_at,
+    };
+  }
+  return null;
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const data = await request.json();
+    if (data && typeof data === "object") {
+      return data as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonAny(request: Request): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+async function computeSummary(messId: string, month: string) {
+  const [members, meals, expenses, payments] = await Promise.all([
+    dbRepo.getMembersByMessId(messId),
+    dbRepo.getMealsByMessAndMonth(messId, month),
+    dbRepo.getExpensesByMessAndMonth(messId, month),
+    dbRepo.getPaymentsByMessAndMonth(messId, month),
+  ]);
+
+  const food = expenses
+    .filter((e) => e.type === "meal")
+    .reduce((s, e) => s + Number(e.amount || 0), 0);
+  const household = expenses
+    .filter((e) => e.type === "household")
+    .reduce((s, e) => s + Number(e.amount || 0), 0);
+  const total_meals = meals.reduce(
+    (s, m) => s + Number(m.breakfast || 0) + Number(m.lunch || 0) + Number(m.dinner || 0),
+    0,
+  );
+  const deposits = payments.reduce((s, p) => s + Number(p.amount || 0), 0);
+  const active_members = members.filter((m) => m.status === "active").length;
+  const rate = mealRate(food, total_meals);
+  const sharedPerActive = active_members > 0 ? household / active_members : 0;
+
+  return {
+    mess: undefined as DbMess | undefined,
+    members,
+    meals,
+    expenses,
+    payments,
+    rate,
+    sharedPerActive,
+    summary: {
+      food,
+      household,
+      total_meals,
+      deposits,
+      active_members,
+    },
+  };
+}
+
+async function buildWorkspacePayload(
+  mess: DbMess,
+  month: string,
+  claims: JwtClaims | null,
+) {
+  const data = await computeSummary(mess.id, month);
+  const isAdmin = claims?.role === "admin" && claims.messId === mess.id;
+  const isGuestMember = !isAdmin && claims?.messId === mess.id;
+  const myMemberId = claims?.memberId ?? null;
+  const notifications = await dbRepo.getNotifications(
+    mess.id,
+    myMemberId ?? undefined,
+    isAdmin,
+  );
+
+  const visibleMess = isAdmin
+    ? mess
+    : mess.show_invite_to_members
+      ? mess
+      : { ...mess, invite_code: "" };
+
+  const sanitizedMembers = isAdmin
+    ? data.members
+    : data.members.map((m) => ({
+        ...m,
+        phone: m.id === myMemberId ? m.phone : "",
+      }));
+
+  return {
+    mess: visibleMess,
+    members: sanitizedMembers,
+    meals: data.meals,
+    expenses: data.expenses,
+    payments: data.payments,
+    summary: data.summary,
+    notifications,
+    isAdmin,
+    isGuestMember,
+    own: myMemberId,
+    myMemberId,
+  };
+}
+
+export async function handleApiRequest(request: Request): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders(request) });
+  }
+
+  const url = new URL(request.url);
+  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  const method = request.method.toUpperCase();
+
+  try {
+    // 0. Health check
+    if (pathname === "/api/health" && method === "GET") {
+      return jsonResponse(request, {
+        status: "ok",
+        service: "Shared Table Ledger API",
+        framework: "TypeScript / Node.js",
+        version: "2.0.0",
+        database: isPostgresConfigured() ? "postgresql" : "standalone",
+        uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
+      });
+    }
+
+    // 1. Auth: Register Admin
+    if (
+      (pathname === "/api/auth/register" || pathname === "/api/auth/register-admin") &&
+      method === "POST"
+    ) {
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const email = String(body["email"] ?? "").trim().toLowerCase();
+      const password = String(body["password"] ?? "");
+      const name = String(body["name"] ?? "").trim();
+      const messName = String(body["messName"] ?? "").trim() || "My Mess";
+      const currency = String(body["currency"] ?? "").trim() || "BDT (৳)";
+
+      if (!email || !password || !name) {
+        return errResponse(request, "Please fill in all required fields", 400);
+      }
+      if (password.length < 6) {
+        return errResponse(request, "Password must be at least 6 characters", 400);
+      }
+      if (messName.length < 2 || messName.length > 80) {
+        return errResponse(request, "Mess name must be between 2 and 80 characters.", 400);
+      }
+
+      const existing = await dbRepo.getUserByEmail(email);
+      if (existing) {
+        return errResponse(request, "An account with this email already exists.", 400);
+      }
+
+      const userId = generateUuid();
+      const messId = generateUuid();
+      const memberId = generateUuid();
+      const code = generateInviteCode();
+      const nowDate = currentDate();
+      const nowIso = new Date().toISOString();
+
+      await dbRepo.createMess({
+        id: messId,
+        owner_id: userId,
+        name: messName,
+        address: "",
+        manager: name,
+        start_day: 1,
+        currency,
+        invite_code: code,
+        show_invite_to_members: true,
+        created_at: nowIso,
+      });
+
+      await dbRepo.addMember({
+        id: memberId,
+        mess_id: messId,
+        user_id: userId,
+        role: "admin",
+        name,
+        phone: "",
+        room: "A-1",
+        joined: nowDate,
+        status: "active",
+        tone: "primary",
+        created_at: nowIso,
+      });
+
+      await dbRepo.createUser({
+        id: userId,
+        email,
+        password_hash: sha256(password),
+        name,
+        mess_id: messId,
+        role: "admin",
+        created_at: nowIso,
+      });
+
+      const token = createJwtToken({
+        userId,
+        role: "admin",
+        messId,
+        memberId,
+      });
+
+      return jsonResponse(request, {
+        userId,
+        email,
+        name,
+        messId,
+        role: "admin",
+        memberId,
+        token,
+        inviteCode: code,
+        createdAt: nowDate,
+      });
+    }
+
+    // 2. Auth: Login
+    if (pathname === "/api/auth/login" && method === "POST") {
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const email = String(body["email"] ?? "").trim().toLowerCase();
+      const password = String(body["password"] ?? "");
+      if (!email || !password) {
+        return errResponse(request, "Email and password are required", 400);
+      }
+
+      const user = await dbRepo.getUserByEmail(email);
+      if (!user || user.password_hash !== sha256(password)) {
+        return errResponse(request, "Invalid email or password", 401);
+      }
+
+      const [mess, members] = await Promise.all([
+        dbRepo.getMessById(user.mess_id),
+        dbRepo.getMembersByMessId(user.mess_id),
+      ]);
+      const adminMember = members.find((m) => m.user_id === user.id);
+      const token = createJwtToken({
+        userId: user.id,
+        role: user.role,
+        messId: user.mess_id,
+        memberId: adminMember?.id,
+      });
+
+      return jsonResponse(request, {
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        messId: user.mess_id,
+        role: user.role,
+        memberId: adminMember?.id ?? null,
+        token,
+        inviteCode: mess?.invite_code ?? "",
+        createdAt: user.created_at,
+      });
+    }
+
+    // 3. Auth: Create Guest/Member Session
+    if (
+      (pathname === "/api/auth/guest-session" || pathname === "/api/guest/session") &&
+      method === "POST"
+    ) {
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const code = String(body["code"] ?? "").trim();
+      if (!/^\d{6}$/.test(code)) {
+        return errResponse(request, "Invitation code must be exactly 6 numeric digits.", 400);
+      }
+
+      const mess = await dbRepo.getMessByInviteCode(code);
+      if (!mess) {
+        return errResponse(
+          request,
+          "This invitation code is invalid or expired. Ask the mess admin for the current code.",
+          404,
+        );
+      }
+
+      const rawMemberId = body["memberId"];
+      let resolvedMemberId: string | null =
+        typeof rawMemberId === "string" && rawMemberId.trim() && rawMemberId !== "new"
+          ? rawMemberId.trim()
+          : null;
+      const name = typeof body["name"] === "string" ? body["name"].trim() : "";
+      const phone = typeof body["phone"] === "string" ? body["phone"].trim().slice(0, 30) : "";
+      const room =
+        typeof body["room"] === "string" && body["room"].trim()
+          ? body["room"].trim().slice(0, 30)
+          : "Unassigned";
+
+      if (resolvedMemberId) {
+        const existing = await dbRepo.getMemberById(resolvedMemberId);
+        if (
+          !existing ||
+          existing.mess_id !== mess.id ||
+          existing.role !== "member" ||
+          existing.status === "left" ||
+          existing.status === "rejected"
+        ) {
+          if (name) {
+            resolvedMemberId = null;
+          } else {
+            return errResponse(
+              request,
+              "This member invitation is no longer available. Ask the mess admin for a current invitation.",
+              404,
+            );
+          }
+        }
+      }
+
+      if (!resolvedMemberId && name) {
+        if (name.length < 1 || name.length > 80) {
+          return errResponse(request, "Member name must be between 1 and 80 characters.", 400);
+        }
+        const currentMembers = await dbRepo.getMembersByMessId(mess.id);
+        const tones = ["mint", "peach", "lime", "cyan"] as const;
+        const tone = tones[currentMembers.length % tones.length] || "mint";
+        const newId = generateUuid();
+
+        await dbRepo.addMember({
+          id: newId,
+          mess_id: mess.id,
+          user_id: null,
+          role: "member",
+          name,
+          phone,
+          room,
+          joined: currentDate(),
+          status: "new",
+          tone,
+          created_at: new Date().toISOString(),
+        });
+        resolvedMemberId = newId;
+
+        await dbRepo.addNotification({
+          id: generateUuid(),
+          mess_id: mess.id,
+          sender_id: newId,
+          recipient_id: null,
+          title: "New Member Joined",
+          message: `${name} joined the mess via invite link.`,
+          type: "notice",
+          created_at: new Date().toISOString(),
+        });
+      }
+
+      const now = Math.floor(Date.now() / 1000);
+      const expiresAt = now + 30 * 24 * 3600;
+      const guestToken = `gst_${generateSecureToken(24)}`;
+      const role = resolvedMemberId ? "member" : "guest";
+
+      await dbRepo.createGuestSession({
+        id: generateUuid(),
+        token: guestToken,
+        mess_id: mess.id,
+        member_id: resolvedMemberId,
+        role,
+        expires_at: expiresAt,
+        revoked: false,
+        created_at: new Date().toISOString(),
+      });
+
+      return jsonResponse(request, {
+        token: guestToken,
+        mess_id: mess.id,
+        member_id: resolvedMemberId,
+        role,
+        expires_at: expiresAt,
+      });
+    }
+
+    // 4. Public Invite Preview: /api/workspace/preview/:code, /api/invites/:code, /api/invite/:code
+    const previewMatch =
+      pathname.match(/^\/api\/workspace\/preview\/([^/]+)$/) ||
+      pathname.match(/^\/api\/invites?\/([^/]+)$/);
+    if (previewMatch && method === "GET") {
+      const code = decodeURIComponent(previewMatch[1] ?? "").trim();
+      if (!/^\d{6}$/.test(code)) {
+        return errResponse(request, "Invitation code must be exactly 6 numeric digits.", 400);
+      }
+      const mess = await dbRepo.getMessByInviteCode(code);
+      if (!mess) {
+        return errResponse(
+          request,
+          "No mess found for that invitation code. It may be invalid, expired, or replaced by a newer code.",
+          404,
+        );
+      }
+      const members = await dbRepo.getMembersByMessId(mess.id);
+      const sanitizedMembers = members
+        .filter((m) => m.status !== "left" && m.status !== "rejected")
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          room: m.room,
+          tone: m.tone,
+          role: m.role,
+          status: m.status,
+        }));
+
+      return jsonResponse(request, {
+        id: mess.id,
+        name: mess.name,
+        manager: mess.manager,
+        address: mess.address,
+        currency: mess.currency,
+        members: sanitizedMembers,
+      });
+    }
+
+    // 5. Public/Token Workspace by Code
+    if (pathname === "/api/workspace/by-code" && method === "POST") {
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const code = String(body["code"] ?? "").trim();
+      const rawMonth = String(body["month"] ?? "");
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+
+      if (!/^\d{6}$/.test(code)) {
+        return errResponse(request, "Invitation code must be exactly 6 numeric digits.", 400);
+      }
+
+      const mess = await dbRepo.getMessByInviteCode(code);
+      if (!mess) {
+        return errResponse(request, "Mess not found with provided code", 404);
+      }
+
+      let claims: JwtClaims | null = null;
+      if (typeof body["token"] === "string" && body["token"].trim()) {
+        const fakeReq = new Request(request.url, {
+          headers: { Authorization: `Bearer ${body["token"].trim()}` },
+        });
+        claims = await authenticate(fakeReq);
+      } else {
+        claims = await authenticate(request);
+      }
+
+      const payload = await buildWorkspacePayload(mess, month, claims);
+      return jsonResponse(request, payload);
+    }
+
+    // All routes below require authentication
+    const claims = await authenticate(request);
+    if (!claims) {
+      return errResponse(request, "Unauthorized: Missing or invalid authentication token", 401);
+    }
+
+    const mess = await dbRepo.getMessById(claims.messId);
+    if (!mess) {
+      return errResponse(request, "Mess not found", 404);
+    }
+    const isAdmin = claims.role === "admin";
+
+    // 6. Auth: /api/auth/me
+    if (pathname === "/api/auth/me" && method === "GET") {
+      const user = await dbRepo.getUserById(claims.userId);
+      return jsonResponse(request, {
+        id: claims.userId,
+        role: claims.role,
+        mess_id: claims.messId,
+        ...(claims.memberId ? { member_id: claims.memberId } : {}),
+        ...(user ? { email: user.email, name: user.name } : {}),
+      });
+    }
+
+    // 7. Workspace
+    if (pathname === "/api/workspace" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const payload = await buildWorkspacePayload(mess, month, claims);
+      return jsonResponse(request, payload);
+    }
+
+    // 8. Members
+    if (pathname === "/api/members" && method === "GET") {
+      const members = await dbRepo.getMembersByMessId(mess.id);
+      return jsonResponse(
+        request,
+        isAdmin
+          ? members
+          : members.map((m) => ({
+              ...m,
+              phone: m.id === claims.memberId ? m.phone : "",
+            })),
+      );
+    }
+
+    if (pathname === "/api/members" && method === "POST") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const name = String(body["name"] ?? "").trim();
+      if (name.length < 1 || name.length > 80) {
+        return errResponse(request, "Member name must be between 1 and 80 characters.", 400);
+      }
+      const phone = String(body["phone"] ?? "").trim().slice(0, 30);
+      const room = String(body["room"] ?? "").trim().slice(0, 30);
+      const currentMembers = await dbRepo.getMembersByMessId(mess.id);
+      const tones = ["mint", "peach", "lime", "cyan"] as const;
+      const tone = String(body["tone"] ?? "") || tones[currentMembers.length % tones.length] || "mint";
+      const id = generateUuid();
+
+      await dbRepo.addMember({
+        id,
+        mess_id: mess.id,
+        user_id: null,
+        role: "member",
+        name,
+        phone,
+        room,
+        joined: currentDate(),
+        status: "active",
+        tone,
+        created_at: new Date().toISOString(),
+      });
+      return jsonResponse(request, { success: true, id });
+    }
+
+    const memberStatusMatch = pathname.match(/^\/api\/members\/([^/]+)\/status$/);
+    if (memberStatusMatch && method === "PUT") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const memberId = decodeURIComponent(memberStatusMatch[1] ?? "");
+      const body = await readJsonBody(request);
+      const status = String(body?.["status"] ?? "");
+      if (status !== "active" && status !== "new" && status !== "left" && status !== "rejected") {
+        return errResponse(request, "Member status must be 'active', 'new', 'rejected', or 'left'.", 400);
+      }
+      const target = await dbRepo.getMemberById(memberId);
+      if (!target || target.mess_id !== mess.id) {
+        return errResponse(request, "Member not found in your mess", 404);
+      }
+      await dbRepo.updateMemberStatus(memberId, status);
+      return jsonResponse(request, { success: true });
+    }
+
+    const memberDeleteMatch = pathname.match(/^\/api\/members\/([^/]+)$/);
+    if (memberDeleteMatch && method === "DELETE") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const memberId = decodeURIComponent(memberDeleteMatch[1] ?? "");
+      const target = await dbRepo.getMemberById(memberId);
+      if (!target || target.mess_id !== mess.id) {
+        return errResponse(request, "Member not found in your mess", 404);
+      }
+      if (target.role === "admin") {
+        return errResponse(request, "Cannot delete the mess admin.", 400);
+      }
+      await dbRepo.deleteMember(memberId);
+      return jsonResponse(request, { success: true });
+    }
+
+    // 9. Meals
+    if (pathname === "/api/meals" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const meals = await dbRepo.getMealsByMessAndMonth(mess.id, month);
+      return jsonResponse(request, meals);
+    }
+
+    if (pathname === "/api/meals/daily" && method === "POST") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const raw = await readJsonAny(request);
+      const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+      const toSave = [];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Record<string, unknown>;
+        const member_id = String(row["member_id"] ?? "");
+        const date = String(row["date"] ?? currentDate()).slice(0, 10);
+        const breakfast = Number(row["breakfast"] ?? 0);
+        const lunch = Number(row["lunch"] ?? 0);
+        const dinner = Number(row["dinner"] ?? 0);
+        if (!member_id) continue;
+        if (
+          breakfast < 0 || breakfast > 10 ||
+          lunch < 0 || lunch > 10 ||
+          dinner < 0 || dinner > 10
+        ) {
+          return errResponse(request, "Meal count must be between 0 and 10 per slot.", 400);
+        }
+        const member = await dbRepo.getMemberById(member_id);
+        if (!member || member.mess_id !== mess.id) {
+          return errResponse(request, "Member does not belong to your mess.", 403);
+        }
+        toSave.push({
+          mess_id: mess.id,
+          member_id,
+          date,
+          breakfast,
+          lunch,
+          dinner,
+        });
+      }
+      await dbRepo.upsertMeals(toSave);
+      return jsonResponse(request, { success: true, count: toSave.length });
+    }
+
+    // 10. Expenses
+    if (pathname === "/api/expenses" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const expenses = await dbRepo.getExpensesByMessAndMonth(mess.id, month);
+      return jsonResponse(request, expenses);
+    }
+
+    if (pathname === "/api/expenses" && method === "POST") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const type = String(body["type"] ?? "meal");
+      if (type !== "meal" && type !== "household") {
+        return errResponse(request, "Expense type must be either 'meal' or 'household'.", 400);
+      }
+      const amount = Number(body["amount"] ?? 0);
+      if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
+        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+      }
+      const category = String(body["category"] ?? "").trim().slice(0, 60) || "Other";
+      const description = String(body["description"] ?? "").trim().slice(0, 300);
+      const date = String(body["date"] ?? currentDate()).slice(0, 10);
+      const methodName = String(body["method"] ?? "Cash").trim().slice(0, 40) || "Cash";
+      const member_id =
+        typeof body["member_id"] === "string" && body["member_id"].trim()
+          ? body["member_id"].trim()
+          : null;
+
+      if (member_id) {
+        const mem = await dbRepo.getMemberById(member_id);
+        if (!mem || mem.mess_id !== mess.id) {
+          return errResponse(request, "Member does not belong to your mess.", 403);
+        }
+      }
+
+      const id = generateUuid();
+      await dbRepo.addExpense({
+        id,
+        mess_id: mess.id,
+        date,
+        type,
+        category,
+        description,
+        amount,
+        member_id,
+        method: methodName,
+        created_at: new Date().toISOString(),
+      });
+      return jsonResponse(request, { success: true, id });
+    }
+
+    const expenseIdMatch = pathname.match(/^\/api\/expenses\/([^/]+)$/);
+    if (expenseIdMatch && method === "PUT") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const expenseId = decodeURIComponent(expenseIdMatch[1] ?? "");
+      const existing = await dbRepo.getExpenseById(expenseId);
+      if (!existing || existing.mess_id !== mess.id) {
+        return errResponse(request, "Expense not found in your mess", 404);
+      }
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const type = body["type"] !== undefined ? String(body["type"]) : existing.type;
+      if (type !== "meal" && type !== "household") {
+        return errResponse(request, "Expense type must be either 'meal' or 'household'.", 400);
+      }
+      const amount = body["amount"] !== undefined ? Number(body["amount"]) : existing.amount;
+      if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
+        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+      }
+
+      await dbRepo.updateExpense({
+        ...existing,
+        date: body["date"] !== undefined ? String(body["date"]).slice(0, 10) : existing.date,
+        type,
+        category:
+          body["category"] !== undefined
+            ? String(body["category"]).trim().slice(0, 60)
+            : existing.category,
+        description:
+          body["description"] !== undefined
+            ? String(body["description"]).trim().slice(0, 300)
+            : existing.description,
+        amount,
+        method:
+          body["method"] !== undefined
+            ? String(body["method"]).trim().slice(0, 40)
+            : existing.method,
+        member_id:
+          body["member_id"] !== undefined
+            ? typeof body["member_id"] === "string" && body["member_id"].trim()
+              ? body["member_id"].trim()
+              : null
+            : existing.member_id,
+      });
+      return jsonResponse(request, { success: true, id: expenseId });
+    }
+
+    if (expenseIdMatch && method === "DELETE") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const expenseId = decodeURIComponent(expenseIdMatch[1] ?? "");
+      const existing = await dbRepo.getExpenseById(expenseId);
+      if (!existing || existing.mess_id !== mess.id) {
+        return errResponse(request, "Expense not found in your mess", 404);
+      }
+      await dbRepo.deleteExpense(expenseId);
+      return jsonResponse(request, { success: true });
+    }
+
+    // 11. Payments
+    if (pathname === "/api/payments" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const payments = await dbRepo.getPaymentsByMessAndMonth(mess.id, month);
+      return jsonResponse(request, payments);
+    }
+
+    if (pathname === "/api/payments" && method === "POST") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const member_id = String(body["member_id"] ?? "").trim();
+      const amount = Number(body["amount"] ?? 0);
+      if (!member_id) return errResponse(request, "Member is required.", 400);
+      if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
+        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+      }
+      const member = await dbRepo.getMemberById(member_id);
+      if (!member || member.mess_id !== mess.id) {
+        return errResponse(request, "Member does not belong to your mess.", 403);
+      }
+
+      const id = generateUuid();
+      await dbRepo.addPayment({
+        id,
+        mess_id: mess.id,
+        date: String(body["date"] ?? currentDate()).slice(0, 10),
+        member_id,
+        amount,
+        method: String(body["method"] ?? "Cash").trim().slice(0, 40) || "Cash",
+        kind: String(body["kind"] ?? "Deposit").trim().slice(0, 30) || "Deposit",
+        reference: String(body["reference"] ?? "").trim().slice(0, 100),
+        created_at: new Date().toISOString(),
+      });
+      return jsonResponse(request, { success: true, id });
+    }
+
+    const paymentIdMatch = pathname.match(/^\/api\/payments\/([^/]+)$/);
+    if (paymentIdMatch && method === "DELETE") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const paymentId = decodeURIComponent(paymentIdMatch[1] ?? "");
+      const existing = await dbRepo.getPaymentById(paymentId);
+      if (!existing || existing.mess_id !== mess.id) {
+        return errResponse(request, "Payment not found in your mess", 404);
+      }
+      await dbRepo.deletePayment(paymentId);
+      return jsonResponse(request, { success: true });
+    }
+
+    // 12. Accounting
+    if (pathname === "/api/accounting/summary" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const data = await computeSummary(mess.id, month);
+      return jsonResponse(request, data.summary);
+    }
+
+    if (pathname === "/api/accounting/ledger" && method === "GET") {
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const data = await computeSummary(mess.id, month);
+      const ledger = buildLedger(
+        data.members,
+        data.meals,
+        data.payments,
+        data.rate,
+        data.sharedPerActive,
+      );
+      return jsonResponse(request, ledger);
+    }
+
+    const statementMatch = pathname.match(/^\/api\/accounting\/statement\/([^/]+)$/);
+    if (statementMatch && method === "GET") {
+      const memberId = decodeURIComponent(statementMatch[1] ?? "");
+      const rawMonth = url.searchParams.get("month") ?? "";
+      const month = isValidMonth(rawMonth) ? rawMonth : currentMonth();
+      const data = await computeSummary(mess.id, month);
+      const ledger = buildLedger(
+        data.members,
+        data.meals,
+        data.payments,
+        data.rate,
+        data.sharedPerActive,
+      );
+      const entry = ledger.find((l) => l.id === memberId);
+      if (!entry) return errResponse(request, "Member not found", 404);
+      return jsonResponse(request, {
+        ...entry,
+        month,
+        meal_rate: data.rate,
+      });
+    }
+
+    // 13. Notifications
+    if (pathname === "/api/notifications" && method === "GET") {
+      const notifications = await dbRepo.getNotifications(
+        mess.id,
+        claims.memberId ?? undefined,
+        isAdmin,
+      );
+      return jsonResponse(request, notifications);
+    }
+
+    if (pathname === "/api/notifications" && method === "POST") {
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const title = String(body["title"] ?? "").trim().slice(0, 120);
+      const message = String(body["message"] ?? "").trim().slice(0, 1000);
+      if (!title || !message) {
+        return errResponse(request, "Title and message are required.", 400);
+      }
+      const rawType = String(body["type"] ?? "notice");
+      const type =
+        rawType === "notice" ||
+        rawType === "reminder" ||
+        rawType === "alert" ||
+        rawType === "info"
+          ? rawType
+          : "notice";
+
+      let senderId: string | null = claims.memberId ?? null;
+      let recipientId: string | null =
+        typeof body["recipient_id"] === "string" && body["recipient_id"].trim()
+          ? body["recipient_id"].trim()
+          : null;
+
+      if (!isAdmin) {
+        if (!claims.memberId) {
+          return errResponse(
+            request,
+            "Only verified mess members can send messages to the admin.",
+            403,
+          );
+        }
+        const callerMember = await dbRepo.getMemberById(claims.memberId);
+        if (
+          !callerMember ||
+          callerMember.mess_id !== mess.id ||
+          callerMember.status === "left" ||
+          callerMember.status === "rejected"
+        ) {
+          return errResponse(
+            request,
+            "Only active mess members can send messages to the admin.",
+            403,
+          );
+        }
+        senderId = callerMember.id;
+        // Members can message the admin only
+        const members = await dbRepo.getMembersByMessId(mess.id);
+        const adminMember = members.find((m) => m.role === "admin");
+        if (!adminMember) {
+          return errResponse(request, "Mess admin not found.", 404);
+        }
+        if (recipientId && recipientId !== adminMember.id) {
+          return errResponse(request, "Members can only send messages to the mess admin.", 403);
+        }
+        recipientId = adminMember.id;
+      }
+
+      const id = generateUuid();
+      await dbRepo.addNotification({
+        id,
+        mess_id: mess.id,
+        sender_id: senderId,
+        recipient_id: recipientId,
+        title,
+        message,
+        type,
+        created_at: new Date().toISOString(),
+      });
+      return jsonResponse(request, { success: true, id });
+    }
+
+    const notifIdMatch = pathname.match(/^\/api\/notifications\/([^/]+)$/);
+    if (notifIdMatch && method === "DELETE") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const notifId = decodeURIComponent(notifIdMatch[1] ?? "");
+      const existing = await dbRepo.getNotificationById(notifId);
+      if (!existing || existing.mess_id !== mess.id) {
+        return errResponse(request, "Notification not found in your mess", 404);
+      }
+      await dbRepo.deleteNotification(notifId);
+      return jsonResponse(request, { success: true });
+    }
+
+    // 14. Settings
+    if (pathname === "/api/settings" && method === "PUT") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const body = await readJsonBody(request);
+      if (!body) return errResponse(request, "Invalid JSON body", 400);
+
+      const updated: DbMess = {
+        ...mess,
+        name:
+          body["name"] !== undefined
+            ? String(body["name"]).trim().slice(0, 80) || mess.name
+            : mess.name,
+        address:
+          body["address"] !== undefined
+            ? String(body["address"]).trim().slice(0, 200)
+            : mess.address,
+        manager:
+          body["manager"] !== undefined
+            ? String(body["manager"]).trim().slice(0, 80) || mess.manager
+            : mess.manager,
+        start_day:
+          body["start_day"] !== undefined
+            ? Math.min(28, Math.max(1, Number(body["start_day"]) || mess.start_day))
+            : mess.start_day,
+        currency:
+          body["currency"] !== undefined
+            ? String(body["currency"]).trim().slice(0, 20) || mess.currency
+            : mess.currency,
+        show_invite_to_members:
+          body["show_invite_to_members"] !== undefined
+            ? Boolean(body["show_invite_to_members"])
+            : mess.show_invite_to_members,
+        meal_categories: Array.isArray(body["meal_categories"])
+          ? (body["meal_categories"] as string[]).map((s) => String(s).trim()).filter(Boolean)
+          : mess.meal_categories,
+        household_categories: Array.isArray(body["household_categories"])
+          ? (body["household_categories"] as string[]).map((s) => String(s).trim()).filter(Boolean)
+          : mess.household_categories,
+      };
+      await dbRepo.updateMess(updated);
+      return jsonResponse(request, { success: true });
+    }
+
+    if (pathname === "/api/settings/regenerate-code" && method === "POST") {
+      if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
+      const newCode = generateInviteCode();
+      await dbRepo.regenerateInviteCode(mess.id, newCode);
+      return jsonResponse(request, { success: true, code: newCode });
+    }
+
+    if (pathname === "/api/settings/invite-code" && method === "GET") {
+      if (!isAdmin && !mess.show_invite_to_members) {
+        return errResponse(request, "Invitation code is hidden by admin.", 403);
+      }
+      return jsonResponse(request, {
+        code: mess.invite_code,
+        show_invite_to_members: mess.show_invite_to_members,
+      });
+    }
+
+    return errResponse(request, `Route not found: ${method} ${pathname}`, 404);
+  } catch (err) {
+    console.error("[API Error]", err);
+    return errResponse(
+      request,
+      err instanceof Error ? err.message : "Internal server error",
+      500,
+    );
+  }
+}
