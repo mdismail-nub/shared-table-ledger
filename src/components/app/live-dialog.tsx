@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, Loader2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,15 +10,34 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { useSave, db, today } from "@/lib/data";
+import { useSave, db, today, useMonth, monthLabel } from "@/lib/data";
 import { useWorkspace } from "@/lib/workspace";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+
+function defaultDateForMonth(month: string): string {
+  const current = today();
+  if (current.startsWith(month)) return current;
+  return /^\d{4}-\d{2}$/.test(month) ? `${month}-01` : current;
+}
 
 export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" }) {
   const [open, setOpen] = useState(false);
   const [type, setType] = useState<"meal" | "household">("meal");
   const w = useWorkspace();
+  const { setMonth } = useMonth();
+  const [date, setDate] = useState(() => defaultDateForMonth(w.month));
+
+  useEffect(() => {
+    setDate(defaultDateForMonth(w.month));
+  }, [w.month]);
+
+  const handleOpenChange = (isOpen: boolean) => {
+    setOpen(isOpen);
+    if (isOpen) {
+      setDate(defaultDateForMonth(w.month));
+    }
+  };
 
   const save = useSave(async (f: FormData) => {
     const val = (k: string) => String(f.get(k) ?? "").trim();
@@ -101,7 +120,7 @@ export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" })
   const eligibleMembers = w.members.filter((m) => m.status === "active");
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
         <Button>
           <Plus />
@@ -116,7 +135,13 @@ export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" })
           onSubmit={async (e) => {
             e.preventDefault();
             try {
-              await save.mutateAsync(new FormData(e.currentTarget));
+              const formData = new FormData(e.currentTarget);
+              const submittedDate = String(formData.get("date") ?? date).trim();
+              await save.mutateAsync(formData);
+              const savedMonth = submittedDate.slice(0, 7);
+              if (kind !== "member" && /^\d{4}-\d{2}$/.test(savedMonth) && savedMonth !== w.month) {
+                setMonth(savedMonth);
+              }
               setOpen(false);
             } catch {
               // Toast displays error, form remains open for corrections
@@ -166,10 +191,16 @@ export function LiveDialog({ kind }: { kind: "member" | "expense" | "payment" })
                   id="date"
                   name="date"
                   type="date"
-                  defaultValue={today()}
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
                   required
                   className="mt-2"
                 />
+                {/^\d{4}-\d{2}$/.test(date.slice(0, 7)) && date.slice(0, 7) !== w.month && (
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Will be recorded in {monthLabel(date.slice(0, 7))}.
+                  </p>
+                )}
               </div>
 
               {kind === "payment" ? (
@@ -305,6 +336,7 @@ export function EditExpenseDialog({
   const [description, setDescription] = useState(expense.description || "");
   const [method, setMethod] = useState(expense.method || "Cash");
   const w = useWorkspace();
+  const { setMonth } = useMonth();
   const qc = useQueryClient();
 
   const handleOpenChange = (isOpen: boolean) => {
@@ -346,6 +378,10 @@ export function EditExpenseDialog({
       setOpen(false);
     },
     onSuccess: () => {
+      const savedMonth = date.slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(savedMonth) && savedMonth !== w.month) {
+        setMonth(savedMonth);
+      }
       toast.success("Expense updated");
       qc.invalidateQueries();
     },

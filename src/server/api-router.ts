@@ -79,6 +79,13 @@ function isValidMonth(month: string): boolean {
   return /^\d{4}-\d{2}$/.test(month);
 }
 
+function isValidDate(date: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [y, m, d] = date.split("-").map(Number) as [number, number, number];
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 function extractToken(request: Request): string | null {
   const auth = request.headers.get("authorization");
   if (auth && auth.startsWith("Bearer ")) {
@@ -747,6 +754,9 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         const row = item as Record<string, unknown>;
         const member_id = String(row["member_id"] ?? "");
         const date = String(row["date"] ?? currentDate()).slice(0, 10);
+        if (!isValidDate(date)) {
+          return errResponse(request, "Please provide a valid meal date (YYYY-MM-DD).", 400);
+        }
         const breakfast = Number(row["breakfast"] ?? 0);
         const lunch = Number(row["lunch"] ?? 0);
         const dinner = Number(row["dinner"] ?? 0);
@@ -811,6 +821,9 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         .trim()
         .slice(0, 300);
       const date = String(body["date"] ?? currentDate()).slice(0, 10);
+      if (!isValidDate(date)) {
+        return errResponse(request, "Please provide a valid expense date (YYYY-MM-DD).", 400);
+      }
       const methodName =
         String(body["method"] ?? "Cash")
           .trim()
@@ -867,9 +880,15 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         );
       }
 
+      const nextDate =
+        body["date"] !== undefined ? String(body["date"]).slice(0, 10) : existing.date;
+      if (!isValidDate(nextDate)) {
+        return errResponse(request, "Please provide a valid expense date (YYYY-MM-DD).", 400);
+      }
+
       await dbRepo.updateExpense({
         ...existing,
-        date: body["date"] !== undefined ? String(body["date"]).slice(0, 10) : existing.date,
+        date: nextDate,
         type,
         category:
           body["category"] !== undefined
@@ -933,11 +952,16 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Member does not belong to your mess.", 403);
       }
 
+      const paymentDate = String(body["date"] ?? currentDate()).slice(0, 10);
+      if (!isValidDate(paymentDate)) {
+        return errResponse(request, "Please provide a valid payment date (YYYY-MM-DD).", 400);
+      }
+
       const id = generateUuid();
       await dbRepo.addPayment({
         id,
         mess_id: mess.id,
-        date: String(body["date"] ?? currentDate()).slice(0, 10),
+        date: paymentDate,
         member_id,
         amount,
         method:

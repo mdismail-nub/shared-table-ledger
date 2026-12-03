@@ -24,6 +24,7 @@ import {
   monthLabel,
   shortMonthYear,
   signOut,
+  setActiveAccountingMonth,
 } from "@/lib/data";
 import { useWorkspace } from "@/lib/workspace";
 import { NotificationDrawer } from "@/components/app/notification-dialog";
@@ -51,6 +52,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    setActiveAccountingMonth(month);
+  }, [month]);
 
   if (path === "/" || path === "/auth" || path.startsWith("/join")) return children;
   const loadingFallback = (
@@ -90,7 +95,10 @@ function WorkspaceShell({ children }: { children: ReactNode }) {
     };
   }, [qc]);
 
-  const months = recentMonths();
+  const recent = recentMonths();
+  const months = recent.includes(w.month)
+    ? recent
+    : [w.month, ...recent].sort((a, b) => b.localeCompare(a));
   const { setMonth } = useMonth();
   const active = (to: string) => path === to;
   const label = (n: (typeof nav)[number]) =>

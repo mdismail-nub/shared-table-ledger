@@ -1,8 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useWorkspace } from "@/lib/workspace";
-import { useSave, db, monthLabel, today, useInviteCode, type MemberStatus } from "@/lib/data";
+import {
+  useSave,
+  db,
+  monthLabel,
+  today,
+  useInviteCode,
+  useMonth,
+  type MemberStatus,
+} from "@/lib/data";
 import { getAdminSession } from "@/lib/mess-store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -111,17 +119,17 @@ export function SpendingChart() {
   const data = Object.values(
     (w.expenses || []).reduce(
       (
-        a: Record<string, { day: string; food: number; household: number }>,
+        a: Record<string, { fullDate: string; day: string; food: number; household: number }>,
         e: { date: string; type: string; amount: number | string },
       ) => {
-        const r = a[e.date] ?? { day: e.date.slice(5), food: 0, household: 0 };
+        const r = a[e.date] ?? { fullDate: e.date, day: e.date.slice(5), food: 0, household: 0 };
         r[e.type === "meal" ? "food" : "household"] += Number(e.amount);
         a[e.date] = r;
         return a;
       },
-      {} as Record<string, { day: string; food: number; household: number }>,
+      {} as Record<string, { fullDate: string; day: string; food: number; household: number }>,
     ),
-  ).reverse();
+  ).sort((a, b) => a.fullDate.localeCompare(b.fullDate));
 
   return (
     <section className="min-w-0">
@@ -733,26 +741,31 @@ export function MembersPage() {
 
 export function MealsPage() {
   const w = useWorkspace();
+  const { setMonth } = useMonth();
   const pendingIds = usePendingEntities();
-  const year = Number(w.month.slice(0, 4));
-  const monthNum = Number(w.month.slice(5, 7));
-  const lastDay = new Date(year, monthNum, 0).getDate();
   const minDate = `${w.month}-01`;
-  const maxDate = `${w.month}-${String(lastDay).padStart(2, "0")}`;
 
   const defaultDay = today().startsWith(w.month) ? today() : minDate;
   const [day, setDay] = useState(defaultDay);
+  const activeDay = day.startsWith(w.month) ? day : defaultDay;
   const [draft, setDraft] = useState<
     Record<string, { breakfast: number; lunch: number; dinner: number }>
   >({});
   const slots = ["breakfast", "lunch", "dinner"] as const;
+
+  useEffect(() => {
+    if (!day.startsWith(w.month)) {
+      setDay(defaultDay);
+      setDraft({});
+    }
+  }, [w.month, defaultDay, day]);
 
   const visible = w.members.filter((m) => m.status === "active");
 
   const row = (id: string) =>
     draft[id] ??
     w.meals.find(
-      (m: { member_id: string; date: string }) => m.member_id === id && m.date === day,
+      (m: { member_id: string; date: string }) => m.member_id === id && m.date === activeDay,
     ) ?? {
       breakfast: 0,
       lunch: 0,
@@ -765,7 +778,7 @@ export function MealsPage() {
       const r = row(m.id);
       return {
         member_id: m.id,
-        date: day,
+        date: activeDay,
         breakfast: Math.max(0, Math.min(10, Number(r.breakfast) || 0)),
         lunch: Math.max(0, Math.min(10, Number(r.lunch) || 0)),
         dinner: Math.max(0, Math.min(10, Number(r.dinner) || 0)),
@@ -781,11 +794,15 @@ export function MealsPage() {
         <Input
           aria-label="Meal date"
           type="date"
-          value={day}
-          min={minDate}
-          max={maxDate}
+          value={activeDay}
           onChange={(e) => {
-            setDay(e.target.value);
+            const nextDay = e.target.value;
+            if (!nextDay) return;
+            const nextMonth = nextDay.slice(0, 7);
+            if (/^\d{4}-\d{2}-\d{2}$/.test(nextDay) && nextMonth !== w.month) {
+              setMonth(nextMonth);
+            }
+            setDay(nextDay);
             setDraft({});
           }}
           className="w-44 bg-card"
@@ -843,7 +860,7 @@ export function MealsPage() {
               {w.meals.some(
                 (meal) =>
                   meal.member_id === m.id &&
-                  meal.date === day &&
+                  meal.date === activeDay &&
                   (pendingIds.has(meal.id) || meal.id.startsWith("ml_offline_")),
               ) && (
                 <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300 shrink-0">

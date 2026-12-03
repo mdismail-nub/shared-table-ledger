@@ -12,6 +12,7 @@ import {
   ADMIN_SESSION_KEY,
   getMessDataById,
   getMessDataByCode,
+  getStoredMess,
   addMemberToStore,
   updateMemberStatusInStore,
   deleteMemberFromStore,
@@ -163,13 +164,20 @@ export const MESS_COLUMNS =
   "id, owner_id, name, address, manager, start_day, currency, show_invite_to_members, meal_categories, household_categories";
 
 /* ---------- month ---------- */
+let activeAccountingMonth: string | null = null;
+export function setActiveAccountingMonth(month: string) {
+  if (/^\d{4}-\d{2}$/.test(month)) {
+    activeAccountingMonth = month;
+  }
+}
+
 export const MonthContext = createContext<{ month: string; setMonth: (m: string) => void }>({
   month: currentMonth(),
   setMonth: () => {},
 });
 export const useMonth = () => useContext(MonthContext);
 export function currentMonth() {
-  return new Date().toISOString().slice(0, 7);
+  return formatLocalDate(new Date()).slice(0, 7);
 }
 export const monthRange = (m: string) => {
   const [y, mo] = m.split("-").map(Number) as [number, number];
@@ -220,13 +228,19 @@ function syncStoreSnapshotToIndexedDB(messId: string, month: string) {
   try {
     const admin = getAdminSession();
     const member = getMemberSession();
-    const snap = getMessDataById(messId, month);
-    if (!snap) return;
-    cacheWorkspaceToIndexedDB(messId, month, {
-      ...snap,
-      isAdmin: Boolean(admin && admin.messId === messId),
-      userId: admin?.userId || member?.memberId || null,
-    }).catch(() => {});
+    const monthsToSync = new Set<string>([month]);
+    if (activeAccountingMonth && /^\d{4}-\d{2}$/.test(activeAccountingMonth)) {
+      monthsToSync.add(activeAccountingMonth);
+    }
+    for (const mKey of monthsToSync) {
+      const snap = getMessDataById(messId, mKey);
+      if (!snap) continue;
+      cacheWorkspaceToIndexedDB(messId, mKey, {
+        ...snap,
+        isAdmin: Boolean(admin && admin.messId === messId),
+        userId: admin?.userId || member?.memberId || null,
+      }).catch(() => {});
+    }
   } catch {
     // ignore
   }
@@ -1005,6 +1019,14 @@ const storeDb = {
 
         if (table === "mess_expenses" && col === "id") {
           const expenseId = String(val);
+          const prevMonth = messId
+            ? getMessDataById(messId, currentMonth())
+                ?.expenses?.find((e) => e.id === expenseId)
+                ?.date?.slice(0, 7) ||
+              getStoredMess(messId)
+                ?.expenses?.find((e) => e.id === expenseId)
+                ?.date?.slice(0, 7)
+            : undefined;
           if (apiClient.isAvailable() && (admin || member)) {
             const res = await apiClient.expenses.update(expenseId, payload);
             if (res.data && !res.error) {
@@ -1012,6 +1034,9 @@ const storeDb = {
                 updateExpenseInStore(messId, expenseId, payload);
                 const monthKey = String(payload.date || today()).slice(0, 7);
                 syncStoreSnapshotToIndexedDB(messId, monthKey);
+                if (prevMonth && prevMonth !== monthKey) {
+                  syncStoreSnapshotToIndexedDB(messId, prevMonth);
+                }
               }
               return { data: payload, error: null };
             }
@@ -1024,6 +1049,9 @@ const storeDb = {
             updateExpenseInStore(messId, expenseId, payload);
             const monthKey = String(payload.date || today()).slice(0, 7);
             syncStoreSnapshotToIndexedDB(messId, monthKey);
+            if (prevMonth && prevMonth !== monthKey) {
+              syncStoreSnapshotToIndexedDB(messId, prevMonth);
+            }
             await queueOfflineMutation({
               messId,
               table: "mess_expenses",
@@ -1075,6 +1103,16 @@ const storeDb = {
         const targetId = String(val);
 
         if (col === "id" && messId) {
+          const storedBeforeDelete = getStoredMess(messId);
+          const itemMonthKey =
+            table === "mess_expenses"
+              ? storedBeforeDelete?.expenses?.find((e) => e.id === targetId)?.date?.slice(0, 7) ||
+                currentMonth()
+              : table === "payments"
+                ? storedBeforeDelete?.payments?.find((p) => p.id === targetId)?.date?.slice(0, 7) ||
+                  currentMonth()
+                : activeAccountingMonth || currentMonth();
+
           // If the record only exists in the offline sync queue (not yet on the server),
           // cancel the pending queued creation and remove it locally without calling the API.
           const isPending = await isEntityPendingSync(targetId);
@@ -1086,7 +1124,7 @@ const storeDb = {
               else if (table === "payments") deletePaymentFromStore(messId, targetId);
               else if (table === "mess_notifications")
                 deleteNotificationFromStore(messId, targetId);
-              syncStoreSnapshotToIndexedDB(messId, currentMonth());
+              syncStoreSnapshotToIndexedDB(messId, itemMonthKey);
               return { data: null, error: null };
             }
           }
@@ -1112,7 +1150,7 @@ const storeDb = {
               else if (table === "payments") deletePaymentFromStore(messId, targetId);
               else if (table === "mess_notifications")
                 deleteNotificationFromStore(messId, targetId);
-              syncStoreSnapshotToIndexedDB(messId, currentMonth());
+              syncStoreSnapshotToIndexedDB(messId, itemMonthKey);
               return { data: null, error: null };
             }
             if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
@@ -1130,7 +1168,7 @@ const storeDb = {
           } else if (table === "mess_notifications") {
             deleteNotificationFromStore(messId, targetId);
           }
-          syncStoreSnapshotToIndexedDB(messId, currentMonth());
+          syncStoreSnapshotToIndexedDB(messId, itemMonthKey);
 
           await queueOfflineMutation({
             messId,

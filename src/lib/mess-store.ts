@@ -380,11 +380,12 @@ function generateInviteCode(): string {
 }
 
 function todayDate() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 function currentMonthStr() {
-  return new Date().toISOString().slice(0, 7);
+  return todayDate().slice(0, 7);
 }
 
 // Seed a default demo admin so fresh installs / previews have instant demo data
@@ -863,8 +864,12 @@ export function getMessDataById(messId: string, month: string) {
   const end = `${nextMo}-01`;
 
   const monthMeals = record.meals.filter((m) => m.date >= start && m.date < end);
-  const monthExpenses = record.expenses.filter((e) => e.date >= start && e.date < end);
-  const monthPayments = record.payments.filter((p) => p.date >= start && p.date < end);
+  const monthExpenses = record.expenses
+    .filter((e) => e.date >= start && e.date < end)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const monthPayments = record.payments
+    .filter((p) => p.date >= start && p.date < end)
+    .sort((a, b) => b.date.localeCompare(a.date));
   const summary = calculateSummary(
     month,
     record.meals,
