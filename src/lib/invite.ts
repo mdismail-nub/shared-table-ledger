@@ -150,7 +150,139 @@ export function parseInviteFromUrl(search: string): InvitePayload | null {
 export function getInviteCodeFromSearch(search: string): string | null {
   if (!search) return null;
   const params = new URLSearchParams(search);
-  const code = params.get("code") ?? parseInviteFromUrl(search)?.code;
-  const clean = code?.trim();
-  return clean && /^\d{6}$/.test(clean) ? clean : null;
+  const rawCode = params.get("code")?.trim();
+  const code = rawCode || parseInviteFromUrl(search)?.code?.trim();
+  return code && /^\d{6}$/.test(code) ? code : null;
+}
+
+export interface MessInvitationLookupResult {
+  id: string;
+  name: string;
+  manager: string;
+  address?: string;
+  currency?: string;
+  meal_categories?: string[];
+  household_categories?: string[];
+  code: string;
+  memberCount?: number;
+  members: InviteMemberSummary[];
+  source: "cpp" | "server" | "local";
+}
+
+/**
+ * Single authoritative invitation lookup used by both URL-link (/join?code=...)
+ * and manual-code entry (/). Preserves leading zeros as a 6-character string.
+ */
+export async function lookupMessInvitation(code: string): Promise<MessInvitationLookupResult> {
+  const clean = (code || "").trim().replace(/\D/g, "").slice(0, 6);
+  if (!/^\d{6}$/.test(clean)) {
+    throw new Error("Enter a valid 6-digit invitation code.");
+  }
+
+  const { cppApi } = await import("./api-client");
+  const config = cppApi.getConfigStatus();
+
+  // 1. Try C++ Drogon REST Backend first when available
+  if (cppApi.isAvailable()) {
+    try {
+      const cppRes = await cppApi.workspace.previewMess(clean);
+      if (cppRes.data && !cppRes.error) {
+        const activeMembers = (cppRes.data.members ?? []).filter(
+          (m) => m.status !== "left" && m.status !== "rejected",
+        );
+        return {
+          id: cppRes.data.id,
+          name: cppRes.data.name,
+          manager: cppRes.data.manager,
+          address: cppRes.data.address,
+          currency: cppRes.data.currency,
+          code: clean,
+          memberCount: activeMembers.filter((m) => m.status === "active").length,
+          members: activeMembers.map((m) => ({
+            id: m.id,
+            name: m.name,
+            room: m.room,
+            tone: m.tone,
+            role: m.role,
+            status: m.status,
+          })),
+          source: "cpp",
+        };
+      }
+    } catch {
+      // Fall through to server-function / local store fallback
+    }
+  }
+
+  // 2. Try TypeScript server function fallback
+  try {
+    const { lookupMessByCodeFn } = await import("./mess.functions");
+    const serverResult = await lookupMessByCodeFn({ data: { code: clean } });
+    if (serverResult) {
+      const activeMembers = (serverResult.members ?? []).filter(
+        (m) => m.status !== "left" && m.status !== "rejected",
+      );
+      return {
+        id: serverResult.id,
+        name: serverResult.name,
+        manager: serverResult.manager,
+        address: serverResult.address,
+        currency: serverResult.currency,
+        meal_categories: serverResult.meal_categories,
+        household_categories: serverResult.household_categories,
+        code: clean,
+        memberCount: activeMembers.filter((m) => m.status === "active").length,
+        members: activeMembers.map((m) => ({
+          id: m.id,
+          name: m.name,
+          room: m.room,
+          tone: m.tone,
+          role: m.role,
+          status: m.status,
+        })),
+        source: "server",
+      };
+    }
+  } catch {
+    // Fall through to local store fallback
+  }
+
+  // 3. Check local mess store fallback (browser only)
+  if (typeof window !== "undefined") {
+    const { findMessByInviteCode } = await import("./mess-store");
+    const local = findMessByInviteCode(clean);
+    if (local) {
+      const activeMembers = (local.members ?? []).filter(
+        (m) => m.status !== "left" && m.status !== "rejected",
+      );
+      return {
+        id: local.mess.id,
+        name: local.mess.name,
+        manager: local.mess.manager,
+        address: local.mess.address,
+        currency: local.mess.currency,
+        meal_categories: local.mess.meal_categories,
+        household_categories: local.mess.household_categories,
+        code: clean,
+        memberCount: activeMembers.filter((m) => m.status === "active").length,
+        members: activeMembers.map((m) => ({
+          id: m.id,
+          name: m.name,
+          room: m.room,
+          tone: m.tone,
+          role: m.role,
+          status: m.status,
+        })),
+        source: "local",
+      };
+    }
+  }
+
+  if (config.isProduction && !config.isConfigured) {
+    throw new Error(config.errorMessage || "Production C++ backend is not configured.");
+  }
+
+  throw new Error(
+    "This invitation code is invalid or expired. Ask the mess admin for the current code.",
+  );
 }

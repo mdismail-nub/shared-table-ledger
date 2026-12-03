@@ -21,14 +21,13 @@ import { Label } from "@/components/ui/label";
 import { pageMeta } from "@/lib/meta";
 import { useMe, db, getMemberSession, setMemberSession, clearMemberSession } from "@/lib/data";
 import {
-  findMessByInviteCode,
   getAdminSession,
   setAdminSession,
   saveStoredMess,
   type AdminSession,
 } from "@/lib/mess-store";
-import { lookupMessByCodeFn, createMessFn } from "@/lib/mess.functions";
-import { createMessInviteLink } from "@/lib/invite";
+import { createMessFn } from "@/lib/mess.functions";
+import { createMessInviteLink, lookupMessInvitation } from "@/lib/invite";
 import { cppApi } from "@/lib/api-client";
 import welcome from "@/assets/onboard-welcome.png";
 import admin from "@/assets/role-admin.png";
@@ -79,144 +78,49 @@ function Welcome() {
     }
     setVerifying(true);
     try {
-      const config = cppApi.getConfigStatus();
-      if (config.isProduction && !config.isConfigured) {
-        throw new Error(config.errorMessage || "The invitation service is not configured.");
+      const resolved = await lookupMessInvitation(clean);
+      const info: MessLookupResult = {
+        id: resolved.id,
+        name: resolved.name,
+        manager: resolved.manager,
+        address: resolved.address ?? "",
+        currency: resolved.currency ?? "BDT (৳)",
+        meal_categories: resolved.meal_categories || [
+          "Rice",
+          "Vegetables",
+          "Fish & meat",
+          "Eggs",
+          "Cooking oil",
+          "Spices",
+          "Other food",
+        ],
+        household_categories: resolved.household_categories || [
+          "Wi-Fi",
+          "Electricity",
+          "Gas",
+          "Water",
+          "Cleaning",
+          "Other household",
+        ],
+        members: (resolved.members || []).map((m) => ({
+          id: m.id,
+          name: m.name,
+        })),
+      };
+      setMessInfo(info);
+      if (info.members && info.members.length > 0 && info.members[0]) {
+        setSelectedMemberId(info.members[0].id);
+      } else {
+        setSelectedMemberId("");
       }
-
-      // 1. Try C++ Drogon REST Backend first (production architecture)
-      if (cppApi.isAvailable()) {
-        let cppError: string | null = null;
-        try {
-          const cppRes = await cppApi.workspace.previewMess(clean);
-          if (cppRes.data && !cppRes.error) {
-            const preview = cppRes.data;
-            const info: MessLookupResult = {
-              id: preview.id,
-              name: preview.name,
-              manager: preview.manager,
-              address: preview.address,
-              currency: preview.currency,
-              meal_categories: (preview as unknown as MessLookupResult).meal_categories || [
-                "Rice",
-                "Vegetables",
-                "Fish & meat",
-                "Eggs",
-                "Cooking oil",
-                "Spices",
-                "Other food",
-              ],
-              household_categories: (preview as unknown as MessLookupResult)
-                .household_categories || [
-                "Wi-Fi",
-                "Electricity",
-                "Gas",
-                "Water",
-                "Cleaning",
-                "Other household",
-              ],
-              members: (preview.members || []).map((m) => ({
-                id: m.id,
-                name: m.name,
-                room: m.room,
-                tone: m.tone,
-                role: m.role,
-                status: m.status,
-              })),
-            };
-            setMessInfo(info);
-            if (info.members && info.members.length > 0 && info.members[0]) {
-              setSelectedMemberId(info.members[0].id);
-            } else {
-              setSelectedMemberId("");
-            }
-            toast.success(`Mess found: ${info.name}`);
-            setVerifying(false);
-            return;
-          }
-          cppError = cppRes.error;
-        } catch (err) {
-          cppError = err instanceof Error ? err.message : "The invitation could not be verified.";
-        }
-        if (config.isProduction) {
-          throw new Error(
-            cppError ||
-              "This invitation code is invalid or has expired. Ask the mess admin for the current code.",
-          );
-        }
-      }
-
-      // 2. Try server function (works across all browsers, incognito, and devices!)
-      try {
-        const sRes = await lookupMessByCodeFn({ data: { code: clean } });
-        if (sRes) {
-          const info: MessLookupResult = {
-            id: sRes.id,
-            name: sRes.name,
-            manager: sRes.manager,
-            address: sRes.address,
-            currency: sRes.currency,
-            meal_categories: sRes.meal_categories,
-            household_categories: sRes.household_categories,
-            members: sRes.members.map((m) => ({
-              id: m.id,
-              name: m.name,
-              room: m.room,
-              tone: m.tone,
-              role: m.role,
-              status: m.status,
-            })),
-          };
-          setMessInfo(info);
-          if (info.members && info.members.length > 0 && info.members[0]) {
-            setSelectedMemberId(info.members[0].id);
-          } else {
-            setSelectedMemberId("");
-          }
-          toast.success(`Mess found: ${info.name}`);
-          setVerifying(false);
-          return;
-        }
-      } catch {
-        // Fall back to local check
-      }
-
-      // 3. Check local mess store fallback
-      const local = findMessByInviteCode(clean);
-      if (local) {
-        const info: MessLookupResult = {
-          id: local.mess.id,
-          name: local.mess.name,
-          manager: local.mess.manager,
-          address: local.mess.address,
-          currency: local.mess.currency,
-          meal_categories: local.mess.meal_categories,
-          household_categories: local.mess.household_categories,
-          members: local.members.map((m) => ({
-            id: m.id,
-            name: m.name,
-            room: m.room,
-            tone: m.tone,
-            role: m.role,
-            status: m.status,
-          })),
-        };
-        setMessInfo(info);
-        if (info.members && info.members.length > 0 && info.members[0]) {
-          setSelectedMemberId(info.members[0].id);
-        } else {
-          setSelectedMemberId("");
-        }
-        toast.success(`Mess found: ${info.name}`);
-        setVerifying(false);
-        return;
-      }
-
-      setMessInfo(null);
-      toast.error("Invalid 6-digit invitation code. Please check with your mess admin.");
+      toast.success(`Mess found: ${info.name}`);
     } catch (err) {
       setMessInfo(null);
-      toast.error(err instanceof Error ? err.message : "Failed to verify code.");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "This invitation code is invalid or expired. Ask the mess admin for the current code.",
+      );
     } finally {
       setVerifying(false);
     }
@@ -408,119 +312,64 @@ function Welcome() {
         if (cleanCode.length !== 6)
           throw new Error("Please enter a valid 6-digit invitation code.");
 
-        let currentMess = messInfo;
-        if (!currentMess) {
-          if (cppApi.isAvailable()) {
-            try {
-              const cppRes = await cppApi.workspace.previewMess(cleanCode);
-              if (cppRes.data && !cppRes.error) {
-                const preview = cppRes.data;
-                currentMess = {
-                  id: preview.id,
-                  name: preview.name,
-                  manager: preview.manager,
-                  address: preview.address,
-                  currency: preview.currency,
-                  meal_categories: (preview as unknown as MessLookupResult).meal_categories || [
-                    "Rice",
-                    "Vegetables",
-                    "Fish & meat",
-                    "Eggs",
-                    "Cooking oil",
-                    "Spices",
-                    "Other food",
-                  ],
-                  household_categories: (preview as unknown as MessLookupResult)
-                    .household_categories || [
-                    "Wi-Fi",
-                    "Electricity",
-                    "Gas",
-                    "Water",
-                    "Cleaning",
-                    "Other household",
-                  ],
-                  members: (preview.members || []).map((m) => ({
-                    id: m.id,
-                    name: m.name,
-                    room: m.room,
-                    tone: m.tone,
-                    role: m.role,
-                    status: m.status,
-                  })),
-                };
-              }
-            } catch {
-              // ignore and try fallback
-            }
-          }
+        const targetMess: MessLookupResult =
+          messInfo ??
+          (await (async () => {
+            const resolved = await lookupMessInvitation(cleanCode);
+            return {
+              id: resolved.id,
+              name: resolved.name,
+              manager: resolved.manager,
+              address: resolved.address ?? "",
+              currency: resolved.currency ?? "BDT (৳)",
+              meal_categories: resolved.meal_categories || [
+                "Rice",
+                "Vegetables",
+                "Fish & meat",
+                "Eggs",
+                "Cooking oil",
+                "Spices",
+                "Other food",
+              ],
+              household_categories: resolved.household_categories || [
+                "Wi-Fi",
+                "Electricity",
+                "Gas",
+                "Water",
+                "Cleaning",
+                "Other household",
+              ],
+              members: (resolved.members || []).map((m) => ({
+                id: m.id,
+                name: m.name,
+              })),
+            };
+          })());
 
-          if (!currentMess) {
-            try {
-              const sRes = await lookupMessByCodeFn({ data: { code: cleanCode } });
-              if (sRes) {
-                currentMess = {
-                  id: sRes.id,
-                  name: sRes.name,
-                  manager: sRes.manager,
-                  address: sRes.address,
-                  currency: sRes.currency,
-                  meal_categories: sRes.meal_categories,
-                  household_categories: sRes.household_categories,
-                  members: sRes.members.map((m) => ({ id: m.id, name: m.name })),
-                };
-              }
-            } catch {
-              // ignore
-            }
-          }
-
-          if (!currentMess) {
-            const local = findMessByInviteCode(cleanCode);
-            if (local) {
-              currentMess = {
-                id: local.mess.id,
-                name: local.mess.name,
-                manager: local.mess.manager,
-                address: local.mess.address,
-                currency: local.mess.currency,
-                meal_categories: local.mess.meal_categories,
-                household_categories: local.mess.household_categories,
-                members: local.members.map((m) => ({ id: m.id, name: m.name })),
-              };
-            }
-          }
-
-          if (!currentMess) {
-            throw new Error("Invalid 6-digit invitation code. Please check with your mess admin.");
-          }
-        }
-
-        const selectedMember = currentMess.members?.find((m) => m.id === selectedMemberId);
+        const selectedMember = targetMess.members?.find((m) => m.id === selectedMemberId);
         let guestToken: string | undefined;
         let resolvedMemberId = selectedMember ? selectedMember.id : null;
 
         // Create guest session on C++ Drogon backend if available
         if (cppApi.isAvailable()) {
-          try {
-            const guestRes = await cppApi.auth.createGuestSession({
-              code: cleanCode,
-              ...(selectedMember ? { memberId: selectedMember.id } : {}),
-            });
-            if (guestRes.data?.token) {
-              guestToken = guestRes.data.token;
-              if (guestRes.data.member_id) {
-                resolvedMemberId = guestRes.data.member_id;
-              }
+          const guestRes = await cppApi.auth.createGuestSession({
+            code: cleanCode,
+            ...(selectedMember ? { memberId: selectedMember.id } : {}),
+          });
+          if (guestRes.data?.token) {
+            guestToken = guestRes.data.token;
+            if (guestRes.data.member_id) {
+              resolvedMemberId = guestRes.data.member_id;
             }
-          } catch {
-            // Ignore if guest session creation fails
+          } else if (guestRes.isNetworkError === false && guestRes.error) {
+            throw new Error(guestRes.error);
           }
         }
 
         setMemberSession({
           code: cleanCode,
-          messId: currentMess.id,
-          messName: currentMess.name,
+          messId: targetMess.id,
+          messName: targetMess.name,
           memberId: resolvedMemberId,
           memberName: selectedMember ? selectedMember.name : "Guest Member",
           token: guestToken,
@@ -528,7 +377,7 @@ function Welcome() {
 
         sessionStorage.removeItem("mm_pending_invite");
         await qc.invalidateQueries();
-        toast.success(`Welcome to ${currentMess.name}!`);
+        toast.success(`Welcome to ${targetMess.name}!`);
         await navigate({ to: "/dashboard" });
       }
     } catch (e) {

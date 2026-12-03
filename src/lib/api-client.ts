@@ -27,32 +27,20 @@ export function isProductionDeployment(): boolean {
 
 export function getCppBackendUrl(): string | null {
   const envUrl =
-    (typeof import.meta !== "undefined" && (import.meta.env as Record<string, string | undefined>)?.[
-      "VITE_CPP_API_URL"
-    ]) ||
-    (typeof process !== "undefined" && process.env?.["VITE_CPP_API_URL"]) ||
-    (isBrowser && (window as unknown as { __CPP_API_URL__?: string }).__CPP_API_URL__);
+    (typeof import.meta !== "undefined" &&
+      (import.meta.env as Record<string, string | undefined>)?.["VITE_API_URL"]) ||
+    (typeof process !== "undefined" && process.env?.["VITE_API_URL"]);
 
   if (envUrl) {
     return envUrl.replace(/\/+$/, "");
   }
 
+  // Same-origin TypeScript REST API served by Vercel / Nitro (/api/*)
   if (isBrowser) {
-    const isLocalhost =
-      window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1" ||
-      window.location.hostname === "[::1]";
-
-    if (isLocalhost) {
-      return "http://localhost:8080";
-    }
-
-    // On remote hosting (e.g. Vercel deployment), there is no localhost:8080 Drogon daemon.
-    // Return null so the app requires VITE_CPP_API_URL instead of attempting impossible calls.
-    return null;
+    return "";
   }
 
-  return "http://localhost:8080";
+  return "http://localhost:3000";
 }
 
 export interface BackendConfigStatus {
@@ -66,18 +54,8 @@ export function getBackendConfigStatus(): BackendConfigStatus {
   const isProd = isProductionDeployment();
   const url = getCppBackendUrl();
 
-  if (isProd && !url) {
-    return {
-      isConfigured: false,
-      isProduction: true,
-      url: null,
-      errorMessage:
-        "Production C++ Drogon backend URL (VITE_CPP_API_URL) is not configured in Vercel. Please set VITE_CPP_API_URL in your Vercel Project Settings.",
-    };
-  }
-
   return {
-    isConfigured: !!url,
+    isConfigured: url !== null,
     isProduction: isProd,
     url,
   };
