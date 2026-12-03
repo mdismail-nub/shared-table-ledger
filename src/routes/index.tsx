@@ -42,7 +42,7 @@ interface MessLookupResult {
   currency?: string;
   meal_categories?: string[];
   household_categories?: string[];
-  members: Array<{ id: string; name: string }>;
+  members: Array<{ id: string; name: string; status?: string }>;
 }
 
 function Welcome() {
@@ -102,10 +102,16 @@ function Welcome() {
         members: eligibleMembers.map((m) => ({
           id: m.id,
           name: m.name,
+          status: m.status,
         })),
       };
       setMessInfo(info);
-      setSelectedMemberId(info.members[0]?.id ?? "");
+      const saved = getMemberSession();
+      const matchedSaved =
+        saved?.messId === info.id && saved.memberId
+          ? info.members.find((m) => m.id === saved.memberId)
+          : undefined;
+      setSelectedMemberId(matchedSaved?.id ?? info.members[0]?.id ?? "");
       toast.success(`Mess found: ${info.name}`);
     } catch (err) {
       setMessInfo(null);
@@ -137,8 +143,16 @@ function Welcome() {
   }, [verifyCode]);
 
   useEffect(() => {
+    const params =
+      typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const urlCode = params?.get("code")?.replace(/\D/g, "").slice(0, 6);
     const existingSession = getMemberSession();
-    if (existingSession?.code) {
+
+    if (urlCode && urlCode.length === 6 && urlCode !== existingSession?.code) {
+      return;
+    }
+
+    if (existingSession?.code || (existingSession?.messId && existingSession?.token)) {
       navigate({ to: "/dashboard", replace: true });
       return;
     }
@@ -246,6 +260,7 @@ function Welcome() {
               members: eligibleMembers.map((m) => ({
                 id: m.id,
                 name: m.name,
+                status: m.status,
               })),
             };
           })());
@@ -514,6 +529,11 @@ function Welcome() {
                           {messInfo.members?.map((m) => (
                             <option key={m.id} value={m.id}>
                               👤 {m.name}
+                              {m.status === "new"
+                                ? " (Pending)"
+                                : m.status === "active"
+                                  ? " (Verified)"
+                                  : ""}
                             </option>
                           ))}
                           <option value="">👀 Visitor / Guest (Read-Only)</option>

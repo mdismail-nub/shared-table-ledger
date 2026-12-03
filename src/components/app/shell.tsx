@@ -25,7 +25,10 @@ import {
   shortMonthYear,
   signOut,
   setActiveAccountingMonth,
+  getMemberSession,
 } from "@/lib/data";
+import { getAdminSession } from "@/lib/mess-store";
+import { getApiBaseUrl } from "@/lib/api-client";
 import { useWorkspace } from "@/lib/workspace";
 import { NotificationDrawer } from "@/components/app/notification-dialog";
 import { usePwa } from "@/lib/pwa";
@@ -86,14 +89,68 @@ function WorkspaceShell({ children }: { children: ReactNode }) {
   const [more, setMore] = useState(false);
 
   useEffect(() => {
+    const invalidateAll = () => {
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
+      void qc.invalidateQueries({ queryKey: ["invite"] });
+      void qc.invalidateQueries({ queryKey: ["me"] });
+      void qc.invalidateQueries({ queryKey: ["mess"] });
+      void qc.invalidateQueries({ queryKey: ["members"] });
+      void qc.invalidateQueries({ queryKey: ["meals"] });
+      void qc.invalidateQueries({ queryKey: ["expenses"] });
+      void qc.invalidateQueries({ queryKey: ["payments"] });
+      void qc.invalidateQueries({ queryKey: ["summary"] });
+      void qc.invalidateQueries({ queryKey: ["trend"] });
+    };
+
     const handleSyncComplete = () => {
-      qc.invalidateQueries();
+      invalidateAll();
     };
     window.addEventListener("mess-sync-complete", handleSyncComplete);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel("mess_workspace_sync");
+        channel.onmessage = () => {
+          invalidateAll();
+        };
+      } catch {
+        // ignore
+      }
+    }
+
+    let es: EventSource | null = null;
+    const token = getAdminSession()?.token || getMemberSession()?.token;
+    const baseUrl = getApiBaseUrl();
+    if (online.isOnline && token && baseUrl !== null && typeof EventSource !== "undefined") {
+      try {
+        es = new EventSource(`${baseUrl}/api/events?token=${encodeURIComponent(token)}`);
+        es.addEventListener("mess-updated", () => {
+          invalidateAll();
+        });
+      } catch {
+        // ignore
+      }
+    }
+
     return () => {
       window.removeEventListener("mess-sync-complete", handleSyncComplete);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // ignore
+        }
+      }
     };
-  }, [qc]);
+  }, [qc, online.isOnline, w.mess?.id, w.isAdmin]);
 
   const recent = recentMonths();
   const months = recent.includes(w.month)
@@ -203,10 +260,22 @@ function WorkspaceShell({ children }: { children: ReactNode }) {
               />
               <div className="min-w-0">
                 <h1 className="truncate text-sm font-bold sm:text-lg">
-                  {nav.find((n) => active(n.to))?.label ?? "Mess Manager"}
+                  {(() => {
+                    const currentNav = nav.find((n) => active(n.to));
+                    return currentNav ? label(currentNav) : "Mess Manager";
+                  })()}
                 </h1>
                 <p className="truncate text-[10px] text-muted-foreground sm:text-xs">
-                  {w.isAdmin ? "Admin" : "Member (View-Only)"} · {w.own?.name ?? "Housemate"}
+                  {w.isAdmin
+                    ? "Admin"
+                    : w.own?.status === "new"
+                      ? "Member (Pending)"
+                      : w.own?.status === "rejected"
+                        ? "Member (Rejected)"
+                        : !w.own
+                          ? "Guest (View-Only)"
+                          : "Member (View-Only)"}{" "}
+                  · {w.own?.name ?? "Housemate"}
                 </p>
               </div>
             </div>

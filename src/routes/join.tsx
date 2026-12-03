@@ -29,7 +29,13 @@ import {
 } from "@/lib/invite";
 import { apiClient } from "@/lib/api-client";
 import { getAdminSession } from "@/lib/mess-store";
-import { db, setMemberSession, type Member } from "@/lib/data";
+import {
+  db,
+  getMemberSession,
+  setMemberSession,
+  broadcastWorkspaceSync,
+  type Member,
+} from "@/lib/data";
 import { APP_LOGO } from "@/lib/logo";
 
 export const Route = createFileRoute("/join")({
@@ -118,7 +124,25 @@ function JoinMessPage() {
       try {
         const resolved = await lookupInvite(code);
         setInviteData(resolved);
-        setMembersList((resolved.members ?? []) as Member[]);
+        const members = (resolved.members ?? []) as Member[];
+        setMembersList(members);
+        const existing = getMemberSession();
+        const matchedExisting =
+          existing?.messId === resolved.id && existing.memberId
+            ? members.find(
+                (m) =>
+                  m.id === existing.memberId &&
+                  m.role !== "admin" &&
+                  m.status !== "left" &&
+                  m.status !== "rejected",
+              )
+            : undefined;
+        if (matchedExisting) {
+          setSelectedMemberId(matchedExisting.id);
+          setMemberName(matchedExisting.name);
+        } else {
+          setSelectedMemberId("new");
+        }
         toast.success(`Mess found: ${resolved.name}`);
       } catch (err) {
         setInviteData(null);
@@ -272,6 +296,7 @@ function JoinMessPage() {
       });
 
       await qc.invalidateQueries();
+      broadcastWorkspaceSync(currentInvite.id);
       toast.success(`Welcome to ${currentInvite.name}, ${memberNameToUse}! 🎉`);
       await navigate({ to: "/dashboard" });
     } catch (err) {
@@ -524,10 +549,13 @@ function JoinMessPage() {
                                 : "border-border hover:bg-muted"
                             }`}
                           >
-                            <span className="truncate">{m.name}</span>
-                            {m.room && (
-                              <span className="text-[10px] text-muted-foreground">{m.room}</span>
-                            )}
+                            <div className="min-w-0 flex-1">
+                              <span className="block truncate">{m.name}</span>
+                              <span className="block text-[10px] text-muted-foreground">
+                                {m.status === "active" ? "Verified" : "Pending"}
+                                {m.room ? ` · ${m.room}` : ""}
+                              </span>
+                            </div>
                           </button>
                         ))}
                     </div>

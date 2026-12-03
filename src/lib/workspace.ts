@@ -29,12 +29,15 @@ export interface WorkspacePayload {
   mess: Mess;
   members: Member[];
   isAdmin: boolean;
+  isGuestMember?: boolean;
   meals: Meal[];
   expenses: Expense[];
   payments: Payment[];
   summary: Summary;
   notifications: NotificationItem[];
   userId: string | null;
+  own?: string | null;
+  myMemberId?: string | null;
   ledger?: WorkspaceLedgerEntry[];
 }
 
@@ -78,10 +81,10 @@ export const workspaceOptions = (month = currentMonth()) =>
       const isOnline = typeof navigator === "undefined" || navigator.onLine;
       const memberSession = getMemberSession();
 
-      if (memberSession?.code) {
+      if (memberSession && (memberSession.code || memberSession.token || memberSession.messId)) {
         if (isOnline && apiClient.isAvailable()) {
           let activeToken = memberSession.token;
-          if (!activeToken) {
+          if (!activeToken && memberSession.code) {
             const refreshRes = await apiClient.auth.createGuestSession({
               code: memberSession.code,
               memberId: memberSession.memberId || undefined,
@@ -98,14 +101,12 @@ export const workspaceOptions = (month = currentMonth()) =>
             }
           }
 
-          let res = await apiClient.workspace.getWorkspaceByCode(
-            memberSession.code,
-            month,
-            activeToken,
-          );
+          let res = activeToken
+            ? await apiClient.workspace.getWorkspace(month)
+            : await apiClient.workspace.getWorkspaceByCode(memberSession.code, month, activeToken);
 
           // Retry once with a fresh guest session if server rejected a stale token
-          if (res.status === 401 && activeToken) {
+          if (res.status === 401 && memberSession.code) {
             const refreshRes = await apiClient.auth.createGuestSession({
               code: memberSession.code,
               memberId: memberSession.memberId || undefined,
@@ -119,15 +120,45 @@ export const workspaceOptions = (month = currentMonth()) =>
                 memberId: refreshRes.data.member_id ?? memberSession.memberId,
                 token: activeToken,
               });
-              res = await apiClient.workspace.getWorkspaceByCode(
-                memberSession.code,
-                month,
-                activeToken,
-              );
+              res = await apiClient.workspace.getWorkspace(month);
             }
           }
 
           if (res.data && !res.error) {
+            const latestSession = getMemberSession();
+            if (latestSession && !getAdminSession()) {
+              const serverInviteCode =
+                typeof res.data.mess?.invite_code === "string" &&
+                /^\d{6}$/.test(res.data.mess.invite_code)
+                  ? res.data.mess.invite_code
+                  : latestSession.code;
+              const resolvedMemId =
+                res.data.myMemberId ??
+                (typeof res.data.own === "string" ? res.data.own : latestSession.memberId);
+              const matchedMem = resolvedMemId
+                ? (res.data.members ?? []).find((m) => m.id === resolvedMemId)
+                : undefined;
+              const nextName = matchedMem?.name || latestSession.memberName;
+              const nextMessName = res.data.mess?.name || latestSession.messName;
+              const nextMessId = res.data.mess?.id || latestSession.messId;
+              if (
+                serverInviteCode !== latestSession.code ||
+                resolvedMemId !== latestSession.memberId ||
+                nextName !== latestSession.memberName ||
+                nextMessName !== latestSession.messName ||
+                nextMessId !== latestSession.messId
+              ) {
+                setMemberSession({
+                  ...latestSession,
+                  messId: nextMessId,
+                  code: serverInviteCode,
+                  memberId: resolvedMemId,
+                  memberName: nextName,
+                  messName: nextMessName,
+                });
+              }
+            }
+
             mergeServerMonthIntoStore(res.data.mess.id, month, {
               mess: res.data.mess,
               members: (res.data.members ?? []) as Member[],
@@ -379,15 +410,25 @@ export function useWorkspace() {
   const rawNotifications = (data?.notifications ?? []) as NotificationItem[];
   const ledger = data?.ledger ?? buildLedger(members, meals, payments, rate, shared);
 
-  const targetUserId = data?.userId || (!data?.isAdmin ? getMemberSession()?.memberId : null);
+  const targetMemberId =
+    data?.myMemberId ||
+    (typeof data?.own === "string" ? data.own : null) ||
+    (!data?.isAdmin ? getMemberSession()?.memberId : null) ||
+    null;
+  const targetUserId = data?.userId || null;
   const ownMember = members.find((m) =>
-    targetUserId ? m.id === targetUserId || m.user_id === targetUserId : false,
+    targetMemberId
+      ? m.id === targetMemberId
+      : targetUserId
+        ? m.id === targetUserId || m.user_id === targetUserId
+        : false,
   );
   const ownLedger = ownMember ? ledger.find((m) => m.id === ownMember.id) : undefined;
   const own = ownMember ? { ...ownMember, ...ownLedger } : undefined;
 
   const myMemberId =
     own?.id ||
+    targetMemberId ||
     (data?.userId && members.some((m) => m.id === data.userId) ? data.userId : undefined);
   const myUserId = own?.user_id;
 
@@ -418,5 +459,6 @@ export function useWorkspace() {
     ledger,
     notifications,
     own,
+    myMemberId: myMemberId ?? null,
   };
 }

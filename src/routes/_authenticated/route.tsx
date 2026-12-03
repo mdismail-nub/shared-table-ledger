@@ -6,9 +6,9 @@ import { getAdminSession } from "@/lib/mess-store";
 export const Route = createFileRoute("/_authenticated")({
   ssr: false,
   beforeLoad: async () => {
-    // 1. Guest member session verified by 6-digit code
+    // 1. Guest member session verified by 6-digit code or session token
     const memberSession = getMemberSession();
-    if (memberSession?.code) {
+    if (memberSession?.code || (memberSession?.messId && memberSession?.token)) {
       return;
     }
 

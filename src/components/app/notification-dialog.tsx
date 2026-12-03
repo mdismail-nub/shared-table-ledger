@@ -505,7 +505,7 @@ export function NotificationDrawer() {
     info: { icon: Info, label: "Info", tone: "bg-cyan text-cyan-foreground" },
   };
 
-  const myId = w.userId || w.own?.id;
+  const myId = w.own?.id || w.myMemberId || w.userId;
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>

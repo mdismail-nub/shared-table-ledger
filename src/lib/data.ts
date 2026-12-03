@@ -160,6 +160,17 @@ export function clearMemberSession() {
   sessionStorage.removeItem(MEMBER_SESSION_KEY);
 }
 
+export function broadcastWorkspaceSync(messId?: string) {
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") return;
+  try {
+    const channel = new BroadcastChannel("mess_workspace_sync");
+    channel.postMessage({ messId: messId ?? null, ts: Date.now() });
+    channel.close();
+  } catch {
+    // ignore
+  }
+}
+
 export const MESS_COLUMNS =
   "id, owner_id, name, address, manager, start_day, currency, show_invite_to_members, meal_categories, household_categories";
 
@@ -404,8 +415,13 @@ export function useInviteCode() {
           if (res.data?.code) {
             if (adminSession) {
               setAdminSession({ ...adminSession, inviteCode: res.data.code });
+            } else if (memberSession && memberSession.code !== res.data.code) {
+              setMemberSession({ ...memberSession, code: res.data.code });
             }
             return res.data.code;
+          }
+          if (res.status === 403 && memberSession && !adminSession) {
+            return null;
           }
           if (
             res.error &&
@@ -684,6 +700,7 @@ export function useSave<T>(
     onSuccess: () => {
       toast.success(success);
       qc.invalidateQueries();
+      broadcastWorkspaceSync(getAdminSession()?.messId || getMemberSession()?.messId);
     },
     onError: (e: Error) => toast.error(e.message),
   });

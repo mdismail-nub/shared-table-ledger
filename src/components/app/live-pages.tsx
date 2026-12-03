@@ -9,6 +9,8 @@ import {
   today,
   useInviteCode,
   useMonth,
+  getMemberSession,
+  broadcastWorkspaceSync,
   type MemberStatus,
 } from "@/lib/data";
 import { getAdminSession } from "@/lib/mess-store";
@@ -108,10 +110,9 @@ function belongsToCurrentUserLedger(
   row: { id: string },
   workspace: ReturnType<typeof useWorkspace>,
 ) {
-  if (!workspace.userId || row.id === workspace.userId) return true;
-  return workspace.members.some(
-    (member) => member.id === row.id && member.user_id === workspace.userId,
-  );
+  const activeId = workspace.own?.id || workspace.myMemberId || workspace.userId;
+  if (!activeId || row.id === activeId) return true;
+  return workspace.members.some((member) => member.id === row.id && member.user_id === activeId);
 }
 
 export function SpendingChart() {
@@ -180,7 +181,7 @@ function NoticeBoard() {
     info: { tone: "bg-cyan text-cyan-foreground", label: "Info" },
   };
 
-  const myId = w.userId || w.own?.id;
+  const myId = w.own?.id || w.myMemberId || w.userId;
 
   return (
     <section className="rounded-2xl sm:rounded-3xl border bg-card p-4 sm:p-6 shadow-card min-w-0">
@@ -306,8 +307,14 @@ export function DashboardPage() {
   const w = useWorkspace();
   const nav = useNavigate();
   const invite = useInviteCode();
-  const inviteCode =
-    invite.data || (w.mess as unknown as { invite_code?: string } | undefined)?.invite_code;
+  const rawMessInviteCode = (w.mess as unknown as { invite_code?: string } | undefined)
+    ?.invite_code;
+  const inviteCode = w.isAdmin
+    ? invite.data || rawMessInviteCode
+    : w.mess?.show_invite_to_members === false
+      ? null
+      : rawMessInviteCode || invite.data;
+  const hasSavedMemberId = Boolean(w.myMemberId || getMemberSession()?.memberId);
 
   return (
     <div className="space-y-6 sm:space-y-8 min-w-0">
@@ -339,18 +346,39 @@ export function DashboardPage() {
         </div>
       </section>
 
-      {!w.isAdmin && w.own?.status !== "active" && w.own?.status !== "left" && (
+      {!w.isAdmin && w.own?.status === "new" && (
         <div
           role="status"
           className="rounded-2xl border border-primary/20 bg-primary/5 p-4 text-sm"
         >
-          <p className="font-semibold">
-            {w.own?.status === "rejected" ? "Membership request rejected" : "Verification pending"}
-          </p>
+          <p className="font-semibold">Verification pending</p>
           <p className="mt-1 text-muted-foreground">
-            {w.own?.status === "rejected"
-              ? "Your mess admin did not approve this request. Contact them if you think this is a mistake."
-              : "Your mess admin needs to verify your membership. Messaging becomes available after approval."}
+            Your mess admin needs to verify your membership. Messaging becomes available after
+            approval.
+          </p>
+        </div>
+      )}
+      {!w.isAdmin && w.own?.status === "rejected" && (
+        <div
+          role="status"
+          className="rounded-2xl border border-destructive/20 bg-destructive/5 p-4 text-sm"
+        >
+          <p className="font-semibold">Membership request rejected</p>
+          <p className="mt-1 text-muted-foreground">
+            Your mess admin did not approve this request. Contact them if you think this is a
+            mistake.
+          </p>
+        </div>
+      )}
+      {!w.isAdmin && !w.own && hasSavedMemberId && (
+        <div
+          role="status"
+          className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm"
+        >
+          <p className="font-semibold">Membership not found</p>
+          <p className="mt-1 text-muted-foreground">
+            Your member profile is no longer listed in this mess. Contact your mess admin if this
+            was unexpected.
           </p>
         </div>
       )}
@@ -511,8 +539,10 @@ export function MembersPage() {
   const removeMember = async (id: string, name: string) => {
     try {
       setDeletingId(id);
-      await db.from("mess_members").delete().eq("id", id);
-      await qc.invalidateQueries({ queryKey: ["workspace"] });
+      const res = await db.from("mess_members").delete().eq("id", id);
+      if (res?.error) throw new Error(res.error.message);
+      await qc.invalidateQueries();
+      broadcastWorkspaceSync(w.mess?.id);
       toast.success(`${name} has been removed from this mess.`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to remove member.");
@@ -954,7 +984,7 @@ export function MealsPage() {
   );
 }
 
-function PaymentList({ limit }: { limit?: number }) {
+function PaymentList({ limit, memberId }: { limit?: number; memberId?: string }) {
   const w = useWorkspace();
   const pendingIds = usePendingEntities();
   const save = useSave(
@@ -962,9 +992,11 @@ function PaymentList({ limit }: { limit?: number }) {
     "Payment removed",
   );
 
-  return w.payments.length ? (
+  const items = memberId ? w.payments.filter((p) => p.member_id === memberId) : w.payments;
+
+  return items.length ? (
     <ul className="divide-y">
-      {w.payments
+      {items
         .slice(0, limit)
         .map(
           (p: {
@@ -1012,21 +1044,48 @@ function PaymentList({ limit }: { limit?: number }) {
         )}
     </ul>
   ) : (
-    <ChartEmpty text="No payments this month" h="h-40" />
+    <ChartEmpty
+      text={memberId ? "No payments recorded for you this month" : "No payments this month"}
+      h="h-40"
+    />
   );
 }
 
 export function PaymentsPage() {
   const w = useWorkspace();
+  const [scope, setScope] = useState<"mine" | "all">("mine");
+  const filterMemberId = !w.isAdmin && w.own && scope === "mine" ? w.own.id : undefined;
+
   return (
-    <>
+    <div className="space-y-4">
       <PageIntro
         title={w.isAdmin ? "Payments" : "My payments"}
         subtitle={monthLabel(w.month)}
-        actions={w.isAdmin ? <LiveDialog kind="payment" /> : null}
+        actions={
+          w.isAdmin ? (
+            <LiveDialog kind="payment" />
+          ) : w.own ? (
+            <div className="flex gap-1">
+              <Button
+                size="sm"
+                variant={scope === "mine" ? "default" : "outline"}
+                onClick={() => setScope("mine")}
+              >
+                My payments
+              </Button>
+              <Button
+                size="sm"
+                variant={scope === "all" ? "default" : "outline"}
+                onClick={() => setScope("all")}
+              >
+                All payments
+              </Button>
+            </div>
+          ) : null
+        }
       />
-      <PaymentList />
-    </>
+      <PaymentList memberId={filterMemberId} />
+    </div>
   );
 }
 
@@ -1293,21 +1352,58 @@ export function SettingsPage() {
   const w = useWorkspace();
   const invite = useInviteCode();
 
-  const save = useSave(async (f: FormData) => {
-    const name = String(f.get("name") ?? "").trim();
-    const manager = String(f.get("manager") ?? "").trim();
-    const address = String(f.get("address") ?? "").trim();
+  const [name, setName] = useState(w.mess?.name ?? "");
+  const [manager, setManager] = useState(w.mess?.manager ?? "");
+  const [address, setAddress] = useState(w.mess?.address ?? "");
+  const [mealCategories, setMealCategories] = useState((w.mess?.meal_categories ?? []).join(", "));
+  const [householdCategories, setHouseholdCategories] = useState(
+    (w.mess?.household_categories ?? []).join(", "),
+  );
+  const [showInvite, setShowInvite] = useState(w.mess?.show_invite_to_members ?? false);
 
-    if (name.length < 2 || name.length > 80)
+  const serverMealCategories = (w.mess?.meal_categories ?? []).join(", ");
+  const serverHouseholdCategories = (w.mess?.household_categories ?? []).join(", ");
+
+  useEffect(() => {
+    setName(w.mess?.name ?? "");
+    setManager(w.mess?.manager ?? "");
+    setAddress(w.mess?.address ?? "");
+    setMealCategories(serverMealCategories);
+    setHouseholdCategories(serverHouseholdCategories);
+    setShowInvite(w.mess?.show_invite_to_members ?? false);
+  }, [
+    w.mess?.id,
+    w.mess?.name,
+    w.mess?.manager,
+    w.mess?.address,
+    w.mess?.show_invite_to_members,
+    serverMealCategories,
+    serverHouseholdCategories,
+  ]);
+
+  const rawMessInviteCode = (w.mess as unknown as { invite_code?: string } | undefined)
+    ?.invite_code;
+  const effectiveInviteCode = w.isAdmin
+    ? invite.data || rawMessInviteCode || null
+    : w.mess?.show_invite_to_members === false
+      ? null
+      : rawMessInviteCode || invite.data || null;
+
+  const save = useSave(async () => {
+    const cleanName = name.trim();
+    const cleanManager = manager.trim();
+    const cleanAddress = address.trim();
+
+    if (cleanName.length < 2 || cleanName.length > 80)
       throw new Error("Mess name must be between 2 and 80 characters.");
-    if (manager.length < 1 || manager.length > 80)
+    if (cleanManager.length < 1 || cleanManager.length > 80)
       throw new Error("Manager name must be between 1 and 80 characters.");
 
-    const meal_categories = String(f.get("meal_categories") ?? "")
+    const meal_categories = mealCategories
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const household_categories = String(f.get("household_categories") ?? "")
+    const household_categories = householdCategories
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
@@ -1322,10 +1418,10 @@ export function SettingsPage() {
     return await db
       .from("messes")
       .update({
-        name,
-        manager,
-        address: address.slice(0, 200),
-        show_invite_to_members: f.get("invite") === "on",
+        name: cleanName,
+        manager: cleanManager,
+        address: cleanAddress.slice(0, 200),
+        show_invite_to_members: showInvite,
         meal_categories,
         household_categories,
       })
@@ -1343,48 +1439,80 @@ export function SettingsPage() {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          save.mutate(new FormData(e.currentTarget));
+          save.mutate(undefined);
         }}
         className="space-y-6"
       >
         <div className="grid gap-5 sm:grid-cols-2">
-          {(["name", "manager", "address"] as const).map((k) => (
-            <div key={k}>
-              <Label htmlFor={k} className="capitalize">
-                {k === "name" ? "Mess name" : k}
-              </Label>
-              <Input
-                id={k}
-                name={k}
-                defaultValue={w.mess?.[k]}
-                readOnly={!w.isAdmin}
-                required={k !== "address"}
-                minLength={k === "name" ? 2 : 1}
-                maxLength={k === "address" ? 200 : 80}
-                className="mt-2 h-12 bg-card"
-              />
-            </div>
-          ))}
+          <div>
+            <Label htmlFor="name">Mess name</Label>
+            <Input
+              id="name"
+              name="name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              readOnly={!w.isAdmin}
+              required
+              minLength={2}
+              maxLength={80}
+              className="mt-2 h-12 bg-card"
+            />
+          </div>
+          <div>
+            <Label htmlFor="manager">Manager</Label>
+            <Input
+              id="manager"
+              name="manager"
+              value={manager}
+              onChange={(e) => setManager(e.target.value)}
+              readOnly={!w.isAdmin}
+              required
+              minLength={1}
+              maxLength={80}
+              className="mt-2 h-12 bg-card"
+            />
+          </div>
+          <div>
+            <Label htmlFor="address">Address</Label>
+            <Input
+              id="address"
+              name="address"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              readOnly={!w.isAdmin}
+              maxLength={200}
+              className="mt-2 h-12 bg-card"
+            />
+          </div>
         </div>
 
         <section className="border-t pt-6">
           <h2 className="mb-4 text-lg font-bold">Categories (comma-separated)</h2>
           <div className="grid gap-5 sm:grid-cols-2">
-            {(["meal_categories", "household_categories"] as const).map((k) => (
-              <div key={k}>
-                <Label htmlFor={k}>
-                  {k === "meal_categories" ? "Food categories" : "Household categories"}
-                </Label>
-                <Input
-                  id={k}
-                  name={k}
-                  defaultValue={w.mess?.[k]?.join(", ")}
-                  readOnly={!w.isAdmin}
-                  required
-                  className="mt-2 bg-card"
-                />
-              </div>
-            ))}
+            <div>
+              <Label htmlFor="meal_categories">Food categories</Label>
+              <Input
+                id="meal_categories"
+                name="meal_categories"
+                value={mealCategories}
+                onChange={(e) => setMealCategories(e.target.value)}
+                readOnly={!w.isAdmin}
+                required
+                className="mt-2 bg-card"
+              />
+            </div>
+            <div>
+              <Label htmlFor="household_categories">Household categories</Label>
+              <Input
+                id="household_categories"
+                name="household_categories"
+                value={householdCategories}
+                onChange={(e) => setHouseholdCategories(e.target.value)}
+                readOnly={!w.isAdmin}
+                required
+                className="mt-2 bg-card"
+              />
+            </div>
           </div>
         </section>
 
@@ -1392,7 +1520,7 @@ export function SettingsPage() {
           <>
             <label className="flex items-center justify-between gap-4 border-t pt-6">
               <span className="text-sm font-semibold">Let members see the invitation code</span>
-              <Switch name="invite" defaultChecked={w.mess?.show_invite_to_members ?? false} />
+              <Switch name="invite" checked={showInvite} onCheckedChange={setShowInvite} />
             </label>
             <Button disabled={save.isPending}>
               <Save />
@@ -1402,7 +1530,7 @@ export function SettingsPage() {
         )}
       </form>
 
-      {invite.data && (
+      {effectiveInviteCode && (
         <section className="border-t pt-6">
           <h2 className="text-lg font-bold">Invitation link & code</h2>
           <p className="mt-1 text-xs text-muted-foreground">
@@ -1410,14 +1538,14 @@ export function SettingsPage() {
             account.
           </p>
           <div className="mt-4 flex flex-wrap items-center gap-3">
-            <span className="text-3xl font-extrabold tracking-[0.15em]">{invite.data}</span>
+            <span className="text-3xl font-extrabold tracking-[0.15em]">{effectiveInviteCode}</span>
             <Button
               variant="outline"
               size="icon"
               aria-label="Copy invitation code"
               title="Copy code"
               onClick={async () => {
-                await navigator.clipboard.writeText(invite.data ?? "");
+                await navigator.clipboard.writeText(effectiveInviteCode);
                 toast.success("Code copied");
               }}
             >
@@ -1431,7 +1559,7 @@ export function SettingsPage() {
                   id: w.mess?.id || "",
                   name: w.mess?.name || "",
                   manager: w.mess?.manager || "",
-                  code: invite.data || "",
+                  code: effectiveInviteCode,
                   currency: w.mess?.currency,
                   memberCount: w.members.filter((m) => m.status === "active").length,
                   members: w.members,
@@ -1452,7 +1580,7 @@ export function SettingsPage() {
                   id: w.mess?.id || "",
                   name: w.mess?.name || "",
                   manager: w.mess?.manager || "",
-                  code: invite.data || "",
+                  code: effectiveInviteCode,
                   currency: w.mess?.currency,
                   memberCount: w.members.filter((m) => m.status === "active").length,
                   members: w.members,

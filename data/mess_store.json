@@ -365,6 +365,17 @@
       "expires_at": 1798890325,
       "revoked": true,
       "created_at": "2026-12-03T11:45:25.685Z"
+    },
+    {
+      "id": "8cf2cf98-cdf7-4165-a9e8-103d98d9b5df",
+      "token_hash": "61bb2d33cbe3fc0f979bfeffa2fbcba0ac5eb0b453bdfb931d949128d66a2b89",
+      "user_id": "usr_demo_admin_1",
+      "mess_id": "mess_demo_central_1",
+      "member_id": "mem_admin",
+      "role": "admin",
+      "expires_at": 1798895979,
+      "revoked": false,
+      "created_at": "2026-12-03T13:19:39.528Z"
     }
   ]
 }

@@ -14,6 +14,33 @@ import { checkDatabaseStatus, dbRepo, type DbMess } from "./db.ts";
 
 const startedAt = Date.now();
 
+type MessEventListener = (payload: { type: string; ts: number }) => void;
+
+const sseHolder = globalThis as unknown as {
+  __MESS_SSE_LISTENERS__?: Map<string, Set<MessEventListener>> | undefined;
+};
+
+function getSseMap(): Map<string, Set<MessEventListener>> {
+  if (!sseHolder.__MESS_SSE_LISTENERS__) {
+    sseHolder.__MESS_SSE_LISTENERS__ = new Map();
+  }
+  return sseHolder.__MESS_SSE_LISTENERS__;
+}
+
+export function emitMessEvent(messId: string, type: string): void {
+  if (!messId) return;
+  const listeners = getSseMap().get(messId);
+  if (!listeners || listeners.size === 0) return;
+  const payload = { type, ts: Date.now() };
+  for (const listener of listeners) {
+    try {
+      listener(payload);
+    } catch {
+      // ignore closed listener
+    }
+  }
+}
+
 function isOriginAllowed(request: Request, origin: string): boolean {
   try {
     const reqUrl = new URL(request.url);
@@ -56,6 +83,7 @@ function jsonResponse(request: Request, body: unknown, status = 200): Response {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
       ...corsHeaders(request),
     },
   });
@@ -86,7 +114,7 @@ function isValidDate(date: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-function extractToken(request: Request): string | null {
+function extractToken(request: Request, allowQueryToken = false): string | null {
   const auth = request.headers.get("authorization");
   if (auth && auth.startsWith("Bearer ")) {
     const t = auth.slice(7).trim();
@@ -96,11 +124,22 @@ function extractToken(request: Request): string | null {
   if (guest && guest.trim()) {
     return guest.trim();
   }
+  if (allowQueryToken) {
+    try {
+      const q = new URL(request.url).searchParams.get("token")?.trim();
+      if (q) return q;
+    } catch {
+      // ignore
+    }
+  }
   return null;
 }
 
-async function authenticate(request: Request): Promise<JwtClaims | null> {
-  const token = extractToken(request);
+async function authenticate(
+  request: Request,
+  options: { allowQueryToken?: boolean } = {},
+): Promise<JwtClaims | null> {
+  const token = extractToken(request, Boolean(options.allowQueryToken));
   if (!token) return null;
 
   const tokenHash = sha256(token);
@@ -230,7 +269,7 @@ async function buildWorkspacePayload(mess: DbMess, month: string, claims: JwtCla
     isGuestMember,
     own: myMemberId,
     myMemberId,
-    userId: claims?.userId ?? myMemberId ?? null,
+    userId: isGuestMember ? myMemberId : (claims?.userId ?? myMemberId ?? null),
   };
 }
 
@@ -490,39 +529,54 @@ export async function handleApiRequest(request: Request): Promise<Response> {
           return errResponse(request, "Member name must be between 1 and 80 characters.", 400);
         }
         const currentMembers = await dbRepo.getMembersByMessId(mess.id);
-        const tones = ["mint", "peach", "lime", "cyan"] as const;
-        const tone = tones[currentMembers.length % tones.length] || "mint";
-        const newId = generateUuid();
-
-        await dbRepo.addMember({
-          id: newId,
-          mess_id: mess.id,
-          user_id: null,
-          role: "member",
-          name,
-          phone,
-          room,
-          joined: currentDate(),
-          status: "new",
-          tone,
-          created_at: new Date().toISOString(),
+        const normalizedName = name.toLowerCase();
+        const normalizedPhone = phone.replace(/\s+/g, "");
+        const existingMatch = currentMembers.find((m) => {
+          if (m.role !== "member" || m.status === "left" || m.status === "rejected") return false;
+          if (m.name.trim().toLowerCase() !== normalizedName) return false;
+          const existingPhone = (m.phone || "").replace(/\s+/g, "");
+          if (normalizedPhone && existingPhone) return normalizedPhone === existingPhone;
+          return true;
         });
-        resolvedMemberId = newId;
 
-        await dbRepo.addNotification({
-          id: generateUuid(),
-          mess_id: mess.id,
-          sender_id: newId,
-          recipient_id: null,
-          title: "New Member Joined",
-          message: `${name} joined the mess via invite link.`,
-          type: "notice",
-          created_at: new Date().toISOString(),
-        });
+        if (existingMatch) {
+          resolvedMemberId = existingMatch.id;
+        } else {
+          const tones = ["mint", "peach", "lime", "cyan"] as const;
+          const tone = tones[currentMembers.length % tones.length] || "mint";
+          const newId = generateUuid();
+
+          await dbRepo.addMember({
+            id: newId,
+            mess_id: mess.id,
+            user_id: null,
+            role: "member",
+            name,
+            phone,
+            room,
+            joined: currentDate(),
+            status: "new",
+            tone,
+            created_at: new Date().toISOString(),
+          });
+          resolvedMemberId = newId;
+
+          await dbRepo.addNotification({
+            id: generateUuid(),
+            mess_id: mess.id,
+            sender_id: newId,
+            recipient_id: null,
+            title: "New Member Joined",
+            message: `${name} joined the mess via invite link.`,
+            type: "notice",
+            created_at: new Date().toISOString(),
+          });
+          emitMessEvent(mess.id, "member-joined");
+        }
       }
 
       const now = Math.floor(Date.now() / 1000);
-      const expiresAt = now + 30 * 24 * 3600;
+      const expiresAt = now + 365 * 24 * 3600;
       const guestToken = `gst_${generateSecureToken(24)}`;
       const role = resolvedMemberId ? "member" : "guest";
 
@@ -618,7 +672,9 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     }
 
     // All routes below require authentication
-    const claims = await authenticate(request);
+    const claims = await authenticate(request, {
+      allowQueryToken: pathname === "/api/events" && method === "GET",
+    });
     if (!claims) {
       return errResponse(request, "Unauthorized: Missing or invalid authentication token", 401);
     }
@@ -628,6 +684,74 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       return errResponse(request, "Mess not found", 404);
     }
     const isAdmin = claims.role === "admin";
+
+    // 5b. Real-time Server-Sent Events (SSE) stream for instant admin -> member sync
+    if (pathname === "/api/events" && method === "GET") {
+      const encoder = new TextEncoder();
+      let cleanup: (() => void) | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const listeners = getSseMap();
+          let set = listeners.get(mess.id);
+          if (!set) {
+            set = new Set();
+            listeners.set(mess.id, set);
+          }
+
+          const send = (eventName: string, data: unknown) => {
+            controller.enqueue(
+              encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          };
+
+          const listener: MessEventListener = (payload) => {
+            send("mess-updated", payload);
+          };
+          set.add(listener);
+
+          send("connected", { messId: mess.id, ts: Date.now() });
+
+          const keepAlive = setInterval(() => {
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              clearInterval(keepAlive);
+            }
+          }, 25000);
+
+          cleanup = () => {
+            clearInterval(keepAlive);
+            set?.delete(listener);
+            if (set && set.size === 0) {
+              listeners.delete(mess.id);
+            }
+          };
+
+          request.signal?.addEventListener("abort", () => {
+            cleanup?.();
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+        cancel() {
+          cleanup?.();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          ...corsHeaders(request),
+        },
+      });
+    }
 
     // 6. Auth: /api/auth/me
     if (pathname === "/api/auth/me" && method === "GET") {
@@ -697,6 +821,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         tone,
         created_at: new Date().toISOString(),
       });
+      emitMessEvent(mess.id, "member-added");
       return jsonResponse(request, { success: true, id });
     }
 
@@ -718,6 +843,19 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Member not found in your mess", 404);
       }
       await dbRepo.updateMemberStatus(memberId, status);
+      if (status === "active" && target.status !== "active") {
+        await dbRepo.addNotification({
+          id: generateUuid(),
+          mess_id: mess.id,
+          sender_id: claims.memberId ?? null,
+          recipient_id: target.id,
+          title: "Membership approved",
+          message: `${target.name} has been verified by the mess admin.`,
+          type: "info",
+          created_at: new Date().toISOString(),
+        });
+      }
+      emitMessEvent(mess.id, "member-status-updated");
       return jsonResponse(request, { success: true });
     }
 
@@ -733,6 +871,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Cannot delete the mess admin.", 400);
       }
       await dbRepo.deleteMember(memberId);
+      emitMessEvent(mess.id, "member-deleted");
       return jsonResponse(request, { success: true });
     }
 
@@ -785,6 +924,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         });
       }
       await dbRepo.upsertMeals(toSave);
+      emitMessEvent(mess.id, "meals-updated");
       return jsonResponse(request, { success: true, count: toSave.length });
     }
 
@@ -853,6 +993,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         method: methodName,
         created_at: new Date().toISOString(),
       });
+      emitMessEvent(mess.id, "expense-added");
       return jsonResponse(request, { success: true, id });
     }
 
@@ -910,6 +1051,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
               : null
             : existing.member_id,
       });
+      emitMessEvent(mess.id, "expense-updated");
       return jsonResponse(request, { success: true, id: expenseId });
     }
 
@@ -921,6 +1063,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Expense not found in your mess", 404);
       }
       await dbRepo.deleteExpense(expenseId);
+      emitMessEvent(mess.id, "expense-deleted");
       return jsonResponse(request, { success: true });
     }
 
@@ -977,6 +1120,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
           .slice(0, 100),
         created_at: new Date().toISOString(),
       });
+      emitMessEvent(mess.id, "payment-added");
       return jsonResponse(request, { success: true, id });
     }
 
@@ -989,6 +1133,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Payment not found in your mess", 404);
       }
       await dbRepo.deletePayment(paymentId);
+      emitMessEvent(mess.id, "payment-deleted");
       return jsonResponse(request, { success: true });
     }
 
@@ -1116,6 +1261,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         type,
         created_at: new Date().toISOString(),
       });
+      emitMessEvent(mess.id, "notification-added");
       return jsonResponse(request, { success: true, id });
     }
 
@@ -1128,6 +1274,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         return errResponse(request, "Notification not found in your mess", 404);
       }
       await dbRepo.deleteNotification(notifId);
+      emitMessEvent(mess.id, "notification-deleted");
       return jsonResponse(request, { success: true });
     }
 
@@ -1171,6 +1318,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
           : mess.household_categories,
       };
       await dbRepo.updateMess(updated);
+      emitMessEvent(mess.id, "settings-updated");
       return jsonResponse(request, { success: true });
     }
 
@@ -1178,6 +1326,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       if (!isAdmin) return errResponse(request, "Forbidden: Admin privileges required", 403);
       const newCode = generateInviteCode();
       await dbRepo.regenerateInviteCode(mess.id, newCode);
+      emitMessEvent(mess.id, "invite-code-regenerated");
       return jsonResponse(request, { success: true, code: newCode });
     }
 

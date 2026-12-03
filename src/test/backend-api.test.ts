@@ -211,7 +211,7 @@ describe("TypeScript Backend API End-to-End", () => {
     expect(sakibRow?.shared).toBe(100);
     expect(sakibRow?.balance).toBe(500);
 
-    // 11. Workspace endpoint
+    // 11. Workspace endpoint returns member ID as userId/own/myMemberId (not guest token)
     const wsRes = await handleApiRequest(
       req(`/api/workspace?month=${month}`, { token: sakib.token }),
     );
@@ -220,16 +220,72 @@ describe("TypeScript Backend API End-to-End", () => {
       isAdmin: boolean;
       isGuestMember: boolean;
       myMemberId: string;
+      own: string;
+      userId: string;
       summary: { food: number; household: number; total_meals: number };
     };
     expect(ws.isAdmin).toBe(false);
     expect(ws.isGuestMember).toBe(true);
     expect(ws.myMemberId).toBe(sakib.member_id);
+    expect(ws.own).toBe(sakib.member_id);
+    expect(ws.userId).toBe(sakib.member_id);
     expect(ws.summary.food).toBe(1000);
     expect(ws.summary.household).toBe(200);
     expect(ws.summary.total_meals).toBe(5);
 
-    // 12. Regenerate invite code -> old code rejected, new code works
+    // 11b. Re-joining by name reuses verified active member instead of creating a duplicate pending record
+    const rejoinRes = await handleApiRequest(
+      req("/api/auth/guest-session", {
+        method: "POST",
+        body: {
+          code: adminA.inviteCode,
+          name: "sakib",
+          phone: "01700000001",
+        },
+      }),
+    );
+    expect(rejoinRes.status).toBe(200);
+    const rejoin = (await rejoinRes.json()) as { member_id: string; token: string };
+    expect(rejoin.member_id).toBe(sakib.member_id);
+    const membersAfterRejoinRes = await handleApiRequest(
+      req("/api/members", { token: adminA.token }),
+    );
+    const membersAfterRejoin = (await membersAfterRejoinRes.json()) as Array<{
+      id: string;
+      status: string;
+    }>;
+    expect(membersAfterRejoin.filter((m) => m.id === sakib.member_id)).toHaveLength(1);
+    expect(membersAfterRejoin.find((m) => m.id === sakib.member_id)?.status).toBe("active");
+
+    // 11c. SSE /api/events streams connected + mess-updated when admin updates settings
+    const abortCtrl = new AbortController();
+    const sseReq = new Request(
+      `http://localhost:3000/api/events?token=${encodeURIComponent(sakib.token)}`,
+      { method: "GET", signal: abortCtrl.signal },
+    );
+    const sseRes = await handleApiRequest(sseReq);
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await reader.read();
+    expect(decoder.decode(firstChunk.value)).toContain("event: connected");
+
+    await handleApiRequest(
+      req("/api/settings", {
+        method: "PUT",
+        token: adminA.token,
+        body: { name: "Shapla Mess Updated", show_invite_to_members: false },
+      }),
+    );
+    const secondChunk = await reader.read();
+    const secondText = decoder.decode(secondChunk.value);
+    expect(secondText).toContain("event: mess-updated");
+    expect(secondText).toContain("settings-updated");
+    abortCtrl.abort();
+    await reader.cancel().catch(() => {});
+
+    // 12. Regenerate invite code -> old code rejected, new code works, verified member token still works!
     const regenRes = await handleApiRequest(
       req("/api/settings/regenerate-code", { method: "POST", token: adminA.token }),
     );
@@ -241,6 +297,19 @@ describe("TypeScript Backend API End-to-End", () => {
     }
     const newPreview = await handleApiRequest(req(`/api/workspace/preview/${regen.code}`));
     expect(newPreview.status).toBe(200);
+
+    const memberWsAfterRotate = await handleApiRequest(
+      req(`/api/workspace?month=${month}`, { token: sakib.token }),
+    );
+    expect(memberWsAfterRotate.status).toBe(200);
+    const rotatedWs = (await memberWsAfterRotate.json()) as {
+      mess: { name: string; invite_code: string; show_invite_to_members: boolean };
+      members: Array<{ id: string; status: string }>;
+    };
+    expect(rotatedWs.mess.name).toBe("Shapla Mess Updated");
+    expect(rotatedWs.mess.show_invite_to_members).toBe(false);
+    expect(rotatedWs.mess.invite_code).toBe("");
+    expect(rotatedWs.members.find((m) => m.id === sakib.member_id)?.status).toBe("active");
 
     // 13. Cross-tenant isolation: Admin B cannot edit Admin A's expense
     const regB = await handleApiRequest(
