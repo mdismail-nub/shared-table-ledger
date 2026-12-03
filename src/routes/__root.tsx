@@ -8,7 +8,7 @@ import {
   Scripts,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
@@ -17,6 +17,7 @@ import { supabase, isSupabaseConfigured } from "@/integrations/supabase/client";
 import { Toaster } from "@/components/ui/sonner";
 import { registerPwaServiceWorker } from "@/lib/pwa";
 import { registerBackgroundSync } from "@/lib/offline-sync";
+import { EARLY_BROWSER_GUARD_SCRIPT } from "@/lib/browser-guard";
 
 function NotFoundComponent() {
   return (
@@ -117,11 +118,15 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 
 function RootShell({ children }: { children: ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <head>
+        <script
+          suppressHydrationWarning
+          dangerouslySetInnerHTML={{ __html: EARLY_BROWSER_GUARD_SCRIPT }}
+        />
         <HeadContent />
       </head>
-      <body>
+      <body suppressHydrationWarning>
         {children}
         <Scripts />
       </body>
@@ -132,8 +137,10 @@ function RootShell({ children }: { children: ReactNode }) {
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   const router = useRouter();
+  const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
+    setMounted(true);
     registerPwaServiceWorker();
     registerBackgroundSync();
   }, []);
@@ -160,7 +167,7 @@ function RootComponent() {
       <AppShell>
         <Outlet />
       </AppShell>
-      <Toaster position="top-center" richColors />
+      {mounted ? <Toaster position="top-center" richColors /> : null}
     </QueryClientProvider>
   );
 }

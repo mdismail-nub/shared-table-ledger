@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { supabase, isSupabaseConfigured } from "@/integrations/supabase/client";
-import { cppApi, isNetworkOrConnectionError } from "./api-client";
+import { apiClient, isNetworkOrConnectionError } from "./api-client";
 import { buildLedger, mealRate } from "./accounting";
 import type { Tone } from "@/components/app/ui";
 import {
@@ -23,12 +23,15 @@ import {
   upsertMealInStore,
   addNotificationToStore,
   deleteNotificationFromStore,
-  getStoredMess,
-  ensureStoredMess,
   updateMessSettingsInStore,
-  regenerateInviteCodeInStore,
+  mergeServerMonthIntoStore,
 } from "./mess-store";
-import { enqueueSyncOperation, cancelPendingOperationsForEntity } from "./offline-db";
+import {
+  enqueueSyncOperation,
+  cancelPendingOperationsForEntity,
+  isEntityPendingSync,
+  cacheWorkspaceToIndexedDB,
+} from "./offline-db";
 import { executePendingSync, registerBackgroundSync } from "./offline-sync";
 
 export type MemberStatus = "active" | "new" | "rejected" | "left";
@@ -209,6 +212,45 @@ const num = <T extends Record<string, unknown>>(rows: T[] | null, keys: (keyof T
     return o;
   });
 
+function isBrowserOnline(): boolean {
+  return typeof navigator === "undefined" || navigator.onLine;
+}
+
+function syncStoreSnapshotToIndexedDB(messId: string, month: string) {
+  try {
+    const admin = getAdminSession();
+    const member = getMemberSession();
+    const snap = getMessDataById(messId, month);
+    if (!snap) return;
+    cacheWorkspaceToIndexedDB(messId, month, {
+      ...snap,
+      isAdmin: Boolean(admin && admin.messId === messId),
+      userId: admin?.userId || member?.memberId || null,
+    }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+async function queueOfflineMutation(op: {
+  messId: string;
+  table: string;
+  action: "insert" | "update" | "upsert" | "delete";
+  payload?: unknown;
+  col?: string;
+  val?: unknown;
+}) {
+  const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  await enqueueSyncOperation({
+    uuid,
+    ...op,
+  });
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    registerBackgroundSync();
+  }
+}
+
 /* ---------- me ---------- */
 export function useMe() {
   return useQuery({
@@ -241,9 +283,12 @@ export function useMe() {
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, currentMonth());
         const adminMember = data?.members?.find(
-          (m) => m.role === "admin" || m.user_id === adminSession.userId,
+          (m) =>
+            (adminSession.memberId && m.id === adminSession.memberId) ||
+            m.role === "admin" ||
+            m.user_id === adminSession.userId,
         ) || {
-          id: adminSession.userId,
+          id: adminSession.memberId || adminSession.userId,
           name: adminSession.name,
           role: "admin",
           status: "active",
@@ -297,17 +342,31 @@ export function useMe() {
 }
 export const useIsAdmin = () => !!useMe().data?.isAdmin;
 
-/* ---------- reads (RLS scopes everything to the signed-in user's mess) ---------- */
+/* ---------- reads ---------- */
 export function useMess() {
   return useQuery({
     queryKey: ["mess"],
     queryFn: async () => {
       const adminSession = getAdminSession();
+      const memberSession = getMemberSession();
+      if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+        const res = adminSession
+          ? await apiClient.workspace.getWorkspace(currentMonth())
+          : memberSession?.code
+            ? await apiClient.workspace.getWorkspaceByCode(
+                memberSession.code,
+                currentMonth(),
+                memberSession.token,
+              )
+            : null;
+        if (res?.data?.mess && !res.error) {
+          return res.data.mess;
+        }
+      }
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, currentMonth());
         if (data?.mess) return data.mess;
       }
-      const memberSession = getMemberSession();
       if (memberSession?.code) {
         const data = getMessDataByCode(memberSession.code, currentMonth());
         if (data?.mess) return data.mess;
@@ -318,50 +377,46 @@ export function useMess() {
     },
   });
 }
+
 export function useInviteCode() {
   const adminSession = getAdminSession();
   const memberSession = getMemberSession();
   return useQuery({
     queryKey: ["invite", adminSession?.messId ?? memberSession?.messId ?? "authenticated"],
     queryFn: async () => {
-      if (cppApi.isAvailable()) {
+      if ((adminSession || memberSession) && apiClient.isAvailable()) {
         try {
-          const cppRes = await cppApi.settings.getInviteCode();
-          if (cppRes.data?.code) {
-            return cppRes.data.code;
+          const res = await apiClient.settings.getInviteCode();
+          if (res.data?.code) {
+            if (adminSession) {
+              setAdminSession({ ...adminSession, inviteCode: res.data.code });
+            }
+            return res.data.code;
           }
-          if (cppApi.isProduction() && typeof navigator !== "undefined" && navigator.onLine) {
-            throw new Error(
-              cppRes.error || "The current invitation code could not be loaded from the server.",
-            );
+          if (
+            res.error &&
+            !res.isNetworkError &&
+            !isNetworkOrConnectionError(res.error) &&
+            isBrowserOnline()
+          ) {
+            if (memberSession?.code) return memberSession.code;
+            throw new Error(res.error || "Could not load the current invitation code.");
           }
-        } catch {
-          if (cppApi.isProduction() && typeof navigator !== "undefined" && navigator.onLine) {
-            throw new Error("The current invitation code could not be loaded from the server.");
+        } catch (err) {
+          if (
+            isBrowserOnline() &&
+            err instanceof Error &&
+            !isNetworkOrConnectionError(err.message)
+          ) {
+            throw err;
           }
         }
       }
 
       if (adminSession) {
-        if (
-          cppApi.isProduction() &&
-          cppApi.getConfigStatus().isConfigured === false &&
-          (typeof navigator === "undefined" || navigator.onLine)
-        ) {
-          throw new Error(
-            cppApi.getConfigStatus().errorMessage ||
-              "Production invitation service is not configured.",
-          );
-        }
         const data = getMessDataById(adminSession.messId, currentMonth());
         const code = (data?.mess as unknown as { invite_code?: string })?.invite_code;
         if (code) return code;
-        if (adminSession.inviteCode && (typeof navigator === "undefined" || !navigator.onLine)) {
-          return adminSession.inviteCode;
-        }
-        if (cppApi.isProduction()) {
-          throw new Error("The current invitation code is unavailable. Try again when online.");
-        }
         return adminSession.inviteCode ?? null;
       }
 
@@ -377,56 +432,56 @@ export function useInviteCode() {
     },
   });
 }
+
 export function useMembers() {
   return useQuery({
     queryKey: ["members"],
     queryFn: async () => {
       const adminSession = getAdminSession();
+      const memberSession = getMemberSession();
+
+      if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+        const res = await apiClient.members.list();
+        if (res.data && !res.error) return res.data;
+      }
+
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, currentMonth());
         if (data?.members && data.members.length > 0) return data.members;
       }
-      const memberSession = getMemberSession();
       if (memberSession?.code) {
         const data = getMessDataByCode(memberSession.code, currentMonth());
         if (data?.members && data.members.length > 0) return data.members;
       }
-      if (cppApi.isAvailable()) {
-        try {
-          const cppRes = await cppApi.members.list();
-          if (cppRes.data && !cppRes.error) return cppRes.data;
-        } catch {
-          // ignore
-        }
-      }
+
       const { data, error } = await supabase.from("mess_members").select("*").order("created_at");
       if (error) throw error;
       return data as Member[];
     },
   });
 }
+
 export function useMeals(month: string) {
   return useQuery({
     queryKey: ["meals", month],
     queryFn: async () => {
       const adminSession = getAdminSession();
+      const memberSession = getMemberSession();
+
+      if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+        const res = await apiClient.meals.list(month);
+        if (res.data && !res.error) return res.data;
+      }
+
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, month);
         if (data?.meals) return data.meals;
       }
-      const memberSession = getMemberSession();
       if (memberSession?.code) {
         const data = getMessDataByCode(memberSession.code, month);
         if (data?.meals) return data.meals;
       }
-      if (cppApi.isAvailable()) {
-        try {
-          const cppRes = await cppApi.meals.list(month);
-          if (cppRes.data && !cppRes.error) return cppRes.data;
-        } catch {
-          // ignore
-        }
-      }
+
       const { start, end } = monthRange(month);
       const { data, error } = await supabase
         .from("mess_meals")
@@ -439,28 +494,28 @@ export function useMeals(month: string) {
     },
   });
 }
+
 export function useExpenses(month: string) {
   return useQuery({
     queryKey: ["expenses", month],
     queryFn: async () => {
       const adminSession = getAdminSession();
+      const memberSession = getMemberSession();
+
+      if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+        const res = await apiClient.expenses.list(month);
+        if (res.data && !res.error) return res.data;
+      }
+
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, month);
         if (data?.expenses) return data.expenses;
       }
-      const memberSession = getMemberSession();
       if (memberSession?.code) {
         const data = getMessDataByCode(memberSession.code, month);
         if (data?.expenses) return data.expenses;
       }
-      if (cppApi.isAvailable()) {
-        try {
-          const cppRes = await cppApi.expenses.list(month);
-          if (cppRes.data && !cppRes.error) return cppRes.data;
-        } catch {
-          // ignore
-        }
-      }
+
       const { start, end } = monthRange(month);
       const { data, error } = await supabase
         .from("mess_expenses")
@@ -474,28 +529,28 @@ export function useExpenses(month: string) {
     },
   });
 }
+
 export function usePayments(month: string) {
   return useQuery({
     queryKey: ["payments", month],
     queryFn: async () => {
       const adminSession = getAdminSession();
+      const memberSession = getMemberSession();
+
+      if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+        const res = await apiClient.payments.list(month);
+        if (res.data && !res.error) return res.data;
+      }
+
       if (adminSession) {
         const data = getMessDataById(adminSession.messId, month);
         if (data?.payments) return data.payments;
       }
-      const memberSession = getMemberSession();
       if (memberSession?.code) {
         const data = getMessDataByCode(memberSession.code, month);
         if (data?.payments) return data.payments;
       }
-      if (cppApi.isAvailable()) {
-        try {
-          const cppRes = await cppApi.payments.list(month);
-          if (cppRes.data && !cppRes.error) return cppRes.data;
-        } catch {
-          // ignore
-        }
-      }
+
       const { start, end } = monthRange(month);
       const { data, error } = await supabase
         .from("payments")
@@ -509,25 +564,25 @@ export function usePayments(month: string) {
     },
   });
 }
+
 async function fetchSummary(month: string): Promise<Summary> {
   const adminSession = getAdminSession();
+  const memberSession = getMemberSession();
+
+  if ((adminSession || memberSession) && isBrowserOnline() && apiClient.isAvailable()) {
+    const res = await apiClient.accounting.getSummary(month);
+    if (res.data && !res.error) return res.data;
+  }
+
   if (adminSession) {
     const data = getMessDataById(adminSession.messId, month);
     if (data?.summary) return data.summary;
   }
-  const memberSession = getMemberSession();
   if (memberSession?.code) {
     const data = getMessDataByCode(memberSession.code, month);
     if (data?.summary) return data.summary;
   }
-  if (cppApi.isAvailable()) {
-    try {
-      const cppRes = await cppApi.accounting.getSummary(month);
-      if (cppRes.data && !cppRes.error) return cppRes.data;
-    } catch {
-      // ignore
-    }
-  }
+
   const { start, end } = monthRange(month);
   const { data, error } = await supabase.rpc("mess_month_summary", { _start: start, _end: end });
   if (error) throw error;
@@ -695,78 +750,72 @@ const storeDb = {
       const member = getMemberSession();
       const messId = payload?.mess_id || admin?.messId || member?.messId;
 
-      // 1. Primary: C++ Drogon REST Backend (when available)
-      if (cppApi.isAvailable()) {
-        try {
-          if (table === "mess_expenses") {
-            const expenseData = {
-              date: payload.date || today(),
-              type: (payload.type as "meal" | "household") || "meal",
-              category: payload.category || "General",
-              description: payload.description || "",
-              amount: Number(payload.amount || 0),
-              member_id: payload.member_id || null,
-              method: payload.method || "Cash",
-            };
-            const cppRes = await cppApi.expenses.add(expenseData);
-            if (cppRes.error) {
-              return { data: null, error: { message: cppRes.error } };
-            }
+      if (apiClient.isAvailable() && (admin || member)) {
+        if (table === "mess_expenses") {
+          const expenseData = {
+            date: payload.date || today(),
+            type: (payload.type as "meal" | "household") || "meal",
+            category: payload.category || "General",
+            description: payload.description || "",
+            amount: Number(payload.amount || 0),
+            member_id: payload.member_id || null,
+            method: payload.method || "Cash",
+          };
+          const res = await apiClient.expenses.add(expenseData);
+          if (res.data && !res.error) {
             const added: Expense = {
-              id: cppRes.data?.id || payload.id || `exp_${Date.now()}`,
+              id: res.data.id || payload.id || `exp_${Date.now()}`,
               ...expenseData,
               created_at: payload.created_at || new Date().toISOString(),
             };
             if (messId) {
-              try {
-                addExpenseToStore(messId, added);
-              } catch {
-                // ignore
-              }
+              addExpenseToStore(messId, added);
+              syncStoreSnapshotToIndexedDB(messId, added.date.slice(0, 7));
             }
             return { data: added, error: null };
           }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
+          }
+        }
 
-          if (table === "payments") {
-            const paymentData = {
-              date: payload.date || today(),
-              member_id: payload.member_id,
-              amount: Number(payload.amount || 0),
-              method: payload.method || "Cash",
-              reference: payload.reference || "",
-            };
-            const cppRes = await cppApi.payments.record(paymentData);
-            if (cppRes.error) {
-              return { data: null, error: { message: cppRes.error } };
-            }
+        if (table === "payments") {
+          const paymentData = {
+            date: payload.date || today(),
+            member_id: payload.member_id,
+            amount: Number(payload.amount || 0),
+            method: payload.method || "Cash",
+            reference: payload.reference || "",
+          };
+          const res = await apiClient.payments.record(paymentData);
+          if (res.data && !res.error) {
             const added: Payment = {
-              id: cppRes.data?.id || payload.id || `pay_${Date.now()}`,
+              id: res.data.id || payload.id || `pay_${Date.now()}`,
               ...paymentData,
               kind: payload.kind || "Deposit",
               created_at: payload.created_at || new Date().toISOString(),
             };
             if (messId) {
-              try {
-                addPaymentToStore(messId, added);
-              } catch {
-                // ignore
-              }
+              addPaymentToStore(messId, added);
+              syncStoreSnapshotToIndexedDB(messId, added.date.slice(0, 7));
             }
             return { data: added, error: null };
           }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
+          }
+        }
 
-          if (table === "mess_members") {
-            const memberData = {
-              name: (payload.name || "").trim(),
-              phone: (payload.phone || "").trim(),
-              room: (payload.room || "").trim(),
-            };
-            const cppRes = await cppApi.members.add(memberData);
-            if (cppRes.error) {
-              return { data: null, error: { message: cppRes.error } };
-            }
+        if (table === "mess_members") {
+          const memberData = {
+            name: (payload.name || "").trim(),
+            phone: (payload.phone || "").trim(),
+            room: (payload.room || "").trim(),
+          };
+          const res = await apiClient.members.add(memberData);
+          if (res.data && !res.error) {
             const added: Member = {
-              id: cppRes.data?.id || payload.id || `mem_${Date.now()}`,
+              id: res.data.id || payload.id || `mem_${Date.now()}`,
               user_id: payload.user_id ?? null,
               role: payload.role || "member",
               ...memberData,
@@ -775,184 +824,90 @@ const storeDb = {
               tone: payload.tone || "primary",
             };
             if (messId) {
-              try {
-                addMemberToStore(messId, added);
-              } catch {
-                // ignore
-              }
+              addMemberToStore(messId, added);
+              syncStoreSnapshotToIndexedDB(messId, currentMonth());
             }
             return { data: added, error: null };
           }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
+          }
+        }
 
-          if (table === "mess_notifications") {
-            const notifData = {
-              title: payload.title || "Notice",
-              message: payload.message || "",
-              type: payload.type || "notice",
-              recipient_id: payload.recipient_id ?? null,
-            };
-            const cppRes = await cppApi.notifications.send(notifData);
-            if (cppRes.error) {
-              return { data: null, error: { message: cppRes.error } };
-            }
+        if (table === "mess_notifications") {
+          const notifData = {
+            title: payload.title || "Notice",
+            message: payload.message || "",
+            type: payload.type || "notice",
+            recipient_id: payload.recipient_id ?? null,
+          };
+          const res = await apiClient.notifications.send(notifData);
+          if (res.data && !res.error) {
             const item: NotificationItem = {
-              id: cppRes.data?.id || payload.id || `ntf_${Date.now()}`,
+              id: res.data.id || payload.id || `ntf_${Date.now()}`,
               mess_id: messId || "",
               sender_id: payload.sender_id ?? (admin ? admin.userId : member?.memberId) ?? null,
               ...notifData,
               created_at: payload.created_at || new Date().toISOString(),
             };
             if (messId) {
-              try {
-                addNotificationToStore(messId, item);
-              } catch {
-                // ignore
-              }
+              addNotificationToStore(messId, item);
+              syncStoreSnapshotToIndexedDB(messId, currentMonth());
             }
             return { data: item, error: null };
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : `Failed to save ${table}`;
-          if (!isNetworkOrConnectionError(msg)) {
-            return { data: null, error: { message: msg } };
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
           }
         }
       }
 
-      // 2. Offline / Mock fallback path
-      if (table === "mess_notifications") {
+      // Offline / network-error fallback path (persists locally + queues for automatic sync)
+      if (table === "mess_notifications" && messId) {
         const notifPayload = payload as Partial<NotificationItem>;
-        if (messId) {
-          const item: NotificationItem = {
-            id: notifPayload.id || `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            mess_id: messId,
-            sender_id: notifPayload.sender_id ?? (admin ? admin.userId : member?.memberId) ?? null,
-            recipient_id: notifPayload.recipient_id ?? null,
-            title: notifPayload.title || "Notice",
-            message: notifPayload.message || "",
-            type: notifPayload.type || "notice",
-            created_at: notifPayload.created_at || new Date().toISOString(),
-          };
+        const item: NotificationItem = {
+          id: notifPayload.id || `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          mess_id: messId,
+          sender_id: notifPayload.sender_id ?? (admin ? admin.userId : member?.memberId) ?? null,
+          recipient_id: notifPayload.recipient_id ?? null,
+          title: notifPayload.title || "Notice",
+          message: notifPayload.message || "",
+          type: notifPayload.type || "notice",
+          created_at: notifPayload.created_at || new Date().toISOString(),
+        };
 
-          try {
-            addNotificationToStore(messId, item);
-          } catch {
-            // ignore
-          }
-
-          let serverOk = false;
-          try {
-            const { saveRecordFn } = await import("./mess.functions");
-            const sRes = await saveRecordFn({
-              data: {
-                messId,
-                table: "mess_notifications",
-                action: "insert",
-                payload: item,
-                token: admin?.token || member?.token,
-              },
-            });
-            if (sRes && (sRes as { error?: string }).error) {
-              return { data: null, error: { message: (sRes as { error: string }).error! } };
-            }
-            if (sRes && !(sRes as { error?: string }).error) {
-              serverOk = true;
-            }
-          } catch (err) {
-            const isOffline =
-              (typeof navigator !== "undefined" && !navigator.onLine) ||
-              (err instanceof Error &&
-                (err.message.includes("Failed to fetch") ||
-                  err.message.includes("NetworkError") ||
-                  err.name === "TypeError"));
-
-            if (!isOffline) {
-              const message = err instanceof Error ? err.message : "Failed to send notification";
-              return { data: null, error: { message } };
-            }
-          }
-
-          if (!serverOk) {
-            const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-            await enqueueSyncOperation({
-              uuid,
-              messId,
-              table: "mess_notifications",
-              action: "insert",
-              payload: item,
-            });
-
-            if (typeof navigator !== "undefined" && navigator.onLine) {
-              executePendingSync(messId).catch(() => {});
-            } else {
-              registerBackgroundSync();
-            }
-          }
-
-          return { data: item, error: null };
-        }
+        addNotificationToStore(messId, item);
+        syncStoreSnapshotToIndexedDB(messId, currentMonth());
+        await queueOfflineMutation({
+          messId,
+          table: "mess_notifications",
+          action: "insert",
+          payload: item,
+        });
+        return { data: item, error: null };
       }
 
       if (admin && messId) {
         let added: AnyData = null;
+        let monthKey = currentMonth();
         if (table === "mess_members") {
           added = addMemberToStore(messId, payload);
         } else if (table === "mess_expenses") {
           added = addExpenseToStore(messId, payload);
+          monthKey = String(added.date || today()).slice(0, 7);
         } else if (table === "payments") {
           added = addPaymentToStore(messId, payload);
+          monthKey = String(added.date || today()).slice(0, 7);
         }
 
         if (added) {
-          let serverOk = false;
-          try {
-            const { saveRecordFn } = await import("./mess.functions");
-            const sRes = await saveRecordFn({
-              data: {
-                messId,
-                table,
-                action: "insert",
-                payload: added,
-                token: admin.token,
-              },
-            });
-            if (sRes && (sRes as { error?: string }).error) {
-              return { data: null, error: { message: (sRes as { error: string }).error! } };
-            }
-            if (sRes && !(sRes as { error?: string }).error) {
-              serverOk = true;
-            }
-          } catch (err) {
-            const isOffline =
-              (typeof navigator !== "undefined" && !navigator.onLine) ||
-              (err instanceof Error &&
-                (err.message.includes("Failed to fetch") ||
-                  err.message.includes("NetworkError") ||
-                  err.name === "TypeError"));
-
-            if (!isOffline) {
-              const message = err instanceof Error ? err.message : `Failed to save ${table}`;
-              return { data: null, error: { message } };
-            }
-          }
-
-          if (!serverOk) {
-            const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-            await enqueueSyncOperation({
-              uuid,
-              messId,
-              table,
-              action: "insert",
-              payload: added,
-            });
-
-            if (typeof navigator !== "undefined" && navigator.onLine) {
-              executePendingSync(messId).catch(() => {});
-            } else {
-              registerBackgroundSync();
-            }
-          }
-
+          syncStoreSnapshotToIndexedDB(messId, monthKey);
+          await queueOfflineMutation({
+            messId,
+            table,
+            action: "insert",
+            payload: added,
+          });
           return { data: added, error: null };
         }
       }
@@ -976,47 +931,35 @@ const storeDb = {
           dinner: Number(item.dinner ?? 0),
         }));
 
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.meals.upsertDaily(meals);
-            if (cppRes.error) {
-              return { data: null, error: { message: cppRes.error } };
-            }
+        if (apiClient.isAvailable() && (admin || member)) {
+          const res = await apiClient.meals.upsertDaily(meals);
+          if (res.data && !res.error) {
             if (messId) {
-              try {
-                for (const m of meals) {
-                  upsertMealInStore(messId, m);
-                }
-              } catch {
-                // ignore
+              for (const m of meals) {
+                upsertMealInStore(messId, m);
               }
+              const monthKey = meals[0]?.date?.slice(0, 7) || currentMonth();
+              syncStoreSnapshotToIndexedDB(messId, monthKey);
             }
             return { data: meals, error: null };
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : "C++ meal update failed";
-            if (!isNetworkOrConnectionError(msg)) {
-              return { data: null, error: { message: msg } };
-            }
+          }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return { data: null, error: { message: res.error } };
           }
         }
 
-        // Offline / fallback path
+        // Offline fallback path
         if (messId) {
           const results = meals.map((item) => upsertMealInStore(messId, item));
+          const monthKey = results[0]?.date?.slice(0, 7) || currentMonth();
+          syncStoreSnapshotToIndexedDB(messId, monthKey);
           for (const item of results) {
-            const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-            await enqueueSyncOperation({
-              uuid,
+            await queueOfflineMutation({
               messId,
               table: "mess_meals",
               action: "upsert",
               payload: item,
             });
-          }
-          if (typeof navigator !== "undefined" && navigator.onLine) {
-            executePendingSync(messId).catch(() => {});
-          } else {
-            registerBackgroundSync();
           }
           return { data: results, error: null };
         }
@@ -1031,33 +974,24 @@ const storeDb = {
         const messId = admin?.messId || member?.messId;
 
         if (table === "mess_members" && col === "id") {
-          if (cppApi.isAvailable()) {
-            try {
-              const cppRes = await cppApi.members.updateStatus(String(val), payload.status);
-              if (cppRes.error) {
-                return { data: null, error: { message: cppRes.error } };
-              }
+          if (apiClient.isAvailable() && (admin || member)) {
+            const res = await apiClient.members.updateStatus(String(val), payload.status);
+            if (res.data && !res.error) {
               if (messId) {
-                try {
-                  updateMemberStatusInStore(messId, String(val), payload.status);
-                } catch {
-                  // ignore
-                }
+                updateMemberStatusInStore(messId, String(val), payload.status);
+                syncStoreSnapshotToIndexedDB(messId, currentMonth());
               }
               return { data: null, error: null };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : "C++ status update failed";
-              if (!isNetworkOrConnectionError(msg)) {
-                return { data: null, error: { message: msg } };
-              }
+            }
+            if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+              return { data: null, error: { message: res.error } };
             }
           }
 
           if (messId) {
-            updateMemberStatusInStore(messId, val, payload.status);
-            const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-            await enqueueSyncOperation({
-              uuid,
+            updateMemberStatusInStore(messId, String(val), payload.status);
+            syncStoreSnapshotToIndexedDB(messId, currentMonth());
+            await queueOfflineMutation({
               messId,
               table: "mess_members",
               action: "update",
@@ -1065,134 +999,67 @@ const storeDb = {
               col,
               val,
             });
-            if (typeof navigator !== "undefined" && navigator.onLine) {
-              executePendingSync(messId).catch(() => {});
-            } else {
-              registerBackgroundSync();
-            }
             return { data: null, error: null };
           }
         }
 
         if (table === "mess_expenses" && col === "id") {
           const expenseId = String(val);
-          if (cppApi.isAvailable()) {
-            try {
-              const cppRes = await cppApi.expenses.update(expenseId, payload);
-              if (cppRes.error) {
-                return { data: null, error: { message: cppRes.error } };
-              }
+          if (apiClient.isAvailable() && (admin || member)) {
+            const res = await apiClient.expenses.update(expenseId, payload);
+            if (res.data && !res.error) {
               if (messId) {
-                try {
-                  updateExpenseInStore(messId, expenseId, payload);
-                } catch {
-                  // ignore
-                }
+                updateExpenseInStore(messId, expenseId, payload);
+                const monthKey = String(payload.date || today()).slice(0, 7);
+                syncStoreSnapshotToIndexedDB(messId, monthKey);
               }
               return { data: payload, error: null };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : "C++ expense update failed";
-              if (!isNetworkOrConnectionError(msg)) {
-                return { data: null, error: { message: msg } };
-              }
+            }
+            if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+              return { data: null, error: { message: res.error } };
             }
           }
 
           if (messId) {
             updateExpenseInStore(messId, expenseId, payload);
-            let serverOk = false;
-            try {
-              const { saveRecordFn } = await import("./mess.functions");
-              const sRes = await saveRecordFn({
-                data: {
-                  messId,
-                  table: "mess_expenses",
-                  action: "update",
-                  payload,
-                  col: "id",
-                  val: expenseId,
-                  token: admin?.token || member?.token,
-                },
-              });
-              if (sRes && (sRes as { error?: string }).error) {
-                return { data: null, error: { message: (sRes as { error: string }).error! } };
-              }
-              if (sRes && !(sRes as { error?: string }).error) {
-                serverOk = true;
-              }
-            } catch (err) {
-              const isOffline =
-                (typeof navigator !== "undefined" && !navigator.onLine) ||
-                (err instanceof Error &&
-                  (err.message.includes("Failed to fetch") ||
-                    err.message.includes("NetworkError") ||
-                    err.name === "TypeError"));
-
-              if (!isOffline) {
-                const message = err instanceof Error ? err.message : "Failed to update expense";
-                return { data: null, error: { message } };
-              }
-            }
-
-            if (!serverOk) {
-              const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-              await enqueueSyncOperation({
-                uuid,
-                messId,
-                table: "mess_expenses",
-                action: "update",
-                payload,
-                col: "id",
-                val: expenseId,
-              });
-              if (typeof navigator !== "undefined" && navigator.onLine) {
-                executePendingSync(messId).catch(() => {});
-              } else {
-                registerBackgroundSync();
-              }
-            }
+            const monthKey = String(payload.date || today()).slice(0, 7);
+            syncStoreSnapshotToIndexedDB(messId, monthKey);
+            await queueOfflineMutation({
+              messId,
+              table: "mess_expenses",
+              action: "update",
+              payload,
+              col: "id",
+              val: expenseId,
+            });
             return { data: payload, error: null };
           }
         }
 
         if (table === "messes") {
-          if (cppApi.isAvailable()) {
-            try {
-              const cppRes = await cppApi.settings.update(payload);
-              if (cppRes.error) {
-                return { data: null, error: { message: cppRes.error } };
-              }
+          if (apiClient.isAvailable() && (admin || member)) {
+            const res = await apiClient.settings.update(payload);
+            if (res.data && !res.error) {
               if (messId) {
-                try {
-                  updateMessSettingsInStore(messId, payload);
-                } catch {
-                  // ignore
-                }
+                updateMessSettingsInStore(messId, payload);
+                syncStoreSnapshotToIndexedDB(messId, currentMonth());
               }
               return { data: payload, error: null };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : "C++ settings update failed";
-              if (!isNetworkOrConnectionError(msg)) {
-                return { data: null, error: { message: msg } };
-              }
+            }
+            if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+              return { data: null, error: { message: res.error } };
             }
           }
 
           if (messId) {
             const updated = updateMessSettingsInStore(messId, payload);
-            const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-            await enqueueSyncOperation({
-              uuid,
+            syncStoreSnapshotToIndexedDB(messId, currentMonth());
+            await queueOfflineMutation({
               messId,
               table: "messes",
               action: "update",
               payload,
             });
-            if (typeof navigator !== "undefined" && navigator.onLine) {
-              executePendingSync(messId).catch(() => {});
-            } else {
-              registerBackgroundSync();
-            }
             return { data: updated, error: null };
           }
         }
@@ -1205,115 +1072,75 @@ const storeDb = {
         const admin = getAdminSession();
         const member = getMemberSession();
         const messId = admin?.messId || member?.messId;
+        const targetId = String(val);
 
-        if (col === "id") {
-          // 1. Primary: C++ Drogon REST Backend (when available)
-          if (cppApi.isAvailable()) {
-            try {
-              let cppRes: { data: unknown; error: string | null } = { data: null, error: null };
-              if (table === "mess_members") {
-                cppRes = await cppApi.members.delete(String(val));
-              } else if (table === "mess_expenses") {
-                cppRes = await cppApi.expenses.delete(String(val));
-              } else if (table === "payments") {
-                cppRes = await cppApi.payments.delete(String(val));
-              } else if (table === "mess_notifications") {
-                cppRes = await cppApi.notifications.delete(String(val));
-              }
-              if (cppRes.error) {
-                return { data: null, error: { message: cppRes.error } };
-              }
-              if (messId) {
-                try {
-                  if (table === "mess_members") deleteMemberFromStore(messId, String(val));
-                  else if (table === "mess_expenses") deleteExpenseFromStore(messId, String(val));
-                  else if (table === "payments") deletePaymentFromStore(messId, String(val));
-                  else if (table === "mess_notifications")
-                    deleteNotificationFromStore(messId, String(val));
-                } catch {
-                  // ignore
-                }
-              }
-              return { data: null, error: null };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : "C++ delete failed";
-              if (!isNetworkOrConnectionError(msg)) {
-                return { data: null, error: { message: msg } };
-              }
-            }
-          }
-
-          // 2. Offline / Mock fallback path
-          if (messId) {
-            if (table === "mess_members") {
-              deleteMemberFromStore(messId, val);
-            } else if (table === "mess_expenses") {
-              deleteExpenseFromStore(messId, val);
-            } else if (table === "payments") {
-              deletePaymentFromStore(messId, val);
-            } else if (table === "mess_notifications") {
-              deleteNotificationFromStore(messId, val);
-            }
-
-            const cancelled = await cancelPendingOperationsForEntity(table, val);
+        if (col === "id" && messId) {
+          // If the record only exists in the offline sync queue (not yet on the server),
+          // cancel the pending queued creation and remove it locally without calling the API.
+          const isPending = await isEntityPendingSync(targetId);
+          if (isPending) {
+            const cancelled = await cancelPendingOperationsForEntity(table, targetId);
             if (cancelled > 0) {
+              if (table === "mess_members") deleteMemberFromStore(messId, targetId);
+              else if (table === "mess_expenses") deleteExpenseFromStore(messId, targetId);
+              else if (table === "payments") deletePaymentFromStore(messId, targetId);
+              else if (table === "mess_notifications")
+                deleteNotificationFromStore(messId, targetId);
+              syncStoreSnapshotToIndexedDB(messId, currentMonth());
               return { data: null, error: null };
             }
-
-            let serverOk = false;
-            try {
-              const { saveRecordFn } = await import("./mess.functions");
-              const sRes = await saveRecordFn({
-                data: {
-                  messId,
-                  table,
-                  action: "delete",
-                  col: "id",
-                  val,
-                  token: admin?.token || member?.token,
-                },
-              });
-              if (sRes && (sRes as { error?: string }).error) {
-                return { data: null, error: { message: (sRes as { error: string }).error! } };
-              }
-              if (sRes && !(sRes as { error?: string }).error) {
-                serverOk = true;
-              }
-            } catch (err) {
-              const isOffline =
-                (typeof navigator !== "undefined" && !navigator.onLine) ||
-                (err instanceof Error &&
-                  (err.message.includes("Failed to fetch") ||
-                    err.message.includes("NetworkError") ||
-                    err.name === "TypeError"));
-
-              if (!isOffline) {
-                const message =
-                  err instanceof Error ? err.message : `Failed to delete from ${table}`;
-                return { data: null, error: { message } };
-              }
-            }
-
-            if (!serverOk) {
-              const uuid = `op_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-              await enqueueSyncOperation({
-                uuid,
-                messId,
-                table,
-                action: "delete",
-                col: "id",
-                val,
-              });
-
-              if (typeof navigator !== "undefined" && navigator.onLine) {
-                executePendingSync(messId).catch(() => {});
-              } else {
-                registerBackgroundSync();
-              }
-            }
-
-            return { data: null, error: null };
           }
+
+          if (apiClient.isAvailable() && (admin || member)) {
+            let res: { data: unknown; error: string | null; isNetworkError?: boolean } = {
+              data: null,
+              error: null,
+            };
+            if (table === "mess_members") {
+              res = await apiClient.members.delete(targetId);
+            } else if (table === "mess_expenses") {
+              res = await apiClient.expenses.delete(targetId);
+            } else if (table === "payments") {
+              res = await apiClient.payments.delete(targetId);
+            } else if (table === "mess_notifications") {
+              res = await apiClient.notifications.delete(targetId);
+            }
+
+            if (res.data && !res.error) {
+              if (table === "mess_members") deleteMemberFromStore(messId, targetId);
+              else if (table === "mess_expenses") deleteExpenseFromStore(messId, targetId);
+              else if (table === "payments") deletePaymentFromStore(messId, targetId);
+              else if (table === "mess_notifications")
+                deleteNotificationFromStore(messId, targetId);
+              syncStoreSnapshotToIndexedDB(messId, currentMonth());
+              return { data: null, error: null };
+            }
+            if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+              return { data: null, error: { message: res.error } };
+            }
+          }
+
+          // Offline / network-error fallback path
+          if (table === "mess_members") {
+            deleteMemberFromStore(messId, targetId);
+          } else if (table === "mess_expenses") {
+            deleteExpenseFromStore(messId, targetId);
+          } else if (table === "payments") {
+            deletePaymentFromStore(messId, targetId);
+          } else if (table === "mess_notifications") {
+            deleteNotificationFromStore(messId, targetId);
+          }
+          syncStoreSnapshotToIndexedDB(messId, currentMonth());
+
+          await queueOfflineMutation({
+            messId,
+            table,
+            action: "delete",
+            col: "id",
+            val: targetId,
+          });
+
+          return { data: null, error: null };
         }
 
         return (supabase.from(table as AnyData) as AnyData).delete().eq(col, val);
@@ -1358,65 +1185,46 @@ const storeDb = {
       });
       return { data: res?.id || null, error: null };
     }
+
     const admin = getAdminSession();
     if (admin) {
       if (fn === "regenerate_invite_code") {
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.settings.regenerateCode();
-            if (cppRes.data?.code) {
-              setAdminSession({ ...admin, inviteCode: cppRes.data.code });
-              return { data: cppRes.data.code, error: null };
-            }
-            if (cppApi.isProduction()) {
-              return {
-                data: null,
-                error: {
-                  message:
-                    cppRes.error ||
-                    "The invitation code could not be changed on the server. Please try again.",
-                },
-              };
-            }
-          } catch {
-            if (cppApi.isProduction()) {
-              return {
-                data: null,
-                error: { message: "The invitation code could not be changed on the server." },
-              };
-            }
+        if (apiClient.isAvailable()) {
+          const res = await apiClient.settings.regenerateCode();
+          if (res.data?.code) {
+            setAdminSession({ ...admin, inviteCode: res.data.code });
+            updateMessSettingsInStore(admin.messId, { invite_code: res.data.code });
+            return { data: res.data.code, error: null };
           }
-        }
-        if (cppApi.isProduction()) {
+          if (res.isNetworkError || isNetworkOrConnectionError(res.error)) {
+            return {
+              data: null,
+              error: {
+                message: "You are offline. Reconnect to generate a new invitation code.",
+              },
+            };
+          }
           return {
             data: null,
-            error: { message: "The production invitation service is not configured." },
+            error: {
+              message:
+                res.error ||
+                "The invitation code could not be changed on the server. Please try again.",
+            },
           };
         }
-        const newCode = regenerateInviteCodeInStore(admin.messId);
-        setAdminSession({ ...admin, inviteCode: newCode });
-        return { data: newCode, error: null };
       }
       if (fn === "mess_invite_code") {
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.settings.getInviteCode();
-            if (cppRes.data?.code) {
-              return { data: cppRes.data.code, error: null };
-            }
-            if (cppApi.isProduction()) {
-              return {
-                data: null,
-                error: { message: cppRes.error || "Could not load the current invitation code." },
-              };
-            }
-          } catch {
-            if (cppApi.isProduction()) {
-              return {
-                data: null,
-                error: { message: "Could not load the current invitation code." },
-              };
-            }
+        if (apiClient.isAvailable()) {
+          const res = await apiClient.settings.getInviteCode();
+          if (res.data?.code) {
+            return { data: res.data.code, error: null };
+          }
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            return {
+              data: null,
+              error: { message: res.error || "Could not load the current invitation code." },
+            };
           }
         }
         const data = getMessDataById(admin.messId, currentMonth());
@@ -1445,6 +1253,11 @@ const storeDb = {
 export const db = storeDb as unknown as typeof supabase;
 
 export async function signOut(qc: ReturnType<typeof useQueryClient>) {
+  try {
+    await apiClient.auth.logout();
+  } catch {
+    // ignore logout revocation failures when offline
+  }
   await qc.cancelQueries();
   qc.clear();
   clearMemberSession();
@@ -1461,3 +1274,6 @@ export const greeting = () => {
   return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 };
 export const pendingCodeKey = "mm_pending_invite";
+
+// Suppress unused import warning if executePendingSync or mergeServerMonthIntoStore is referenced dynamically
+export { executePendingSync, mergeServerMonthIntoStore };

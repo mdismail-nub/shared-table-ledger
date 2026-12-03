@@ -26,6 +26,7 @@ export type AdminSession = {
   email: string;
   name: string;
   messId: string;
+  memberId?: string | null | undefined;
   token: string;
   inviteCode?: string | undefined;
   createdAt: string;
@@ -283,7 +284,9 @@ export function ensureStoredMess(messId: string): MessRecord {
   const record: MessRecord = {
     mess: {
       id: messId,
-      name: (admin && admin.messId === messId ? admin.name + "'s Mess" : member?.messName) || "Shared Mess",
+      name:
+        (admin && admin.messId === messId ? admin.name + "'s Mess" : member?.messName) ||
+        "Shared Mess",
       manager: (admin && admin.messId === messId ? admin.name : "Manager") || "Manager",
       address: "",
       start_day: 1,
@@ -298,29 +301,25 @@ export function ensureStoredMess(messId: string): MessRecord {
         "Spices",
         "Other food",
       ],
-      household_categories: [
-        "Wi-Fi",
-        "Electricity",
-        "Gas",
-        "Water",
-        "Cleaning",
-        "Other household",
-      ],
+      household_categories: ["Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"],
       owner_id: admin?.userId || "usr_auto",
     },
-    members: admin && admin.messId === messId ? [
-      {
-        id: `mem_${admin.userId}`,
-        user_id: admin.userId,
-        role: "admin",
-        name: admin.name || "Manager",
-        phone: "",
-        room: "",
-        joined: todayDate(),
-        status: "active",
-        tone: "primary",
-      }
-    ] : [],
+    members:
+      admin && admin.messId === messId
+        ? [
+            {
+              id: `mem_${admin.userId}`,
+              user_id: admin.userId,
+              role: "admin",
+              name: admin.name || "Manager",
+              phone: "",
+              room: "",
+              joined: todayDate(),
+              status: "active",
+              tone: "primary",
+            },
+          ]
+        : [],
     meals: [],
     expenses: [],
     payments: [],
@@ -344,14 +343,35 @@ export function saveStoredMess(messId: string, record: MessRecord) {
     index.push(messId);
     safeSet(MESS_INDEX_KEY, JSON.stringify(index));
   }
+}
 
-  // Also sync to server in background
-  if (typeof window !== "undefined") {
-    import("./mess.functions")
-      .then(({ syncMessToServerFn }) => {
-        syncMessToServerFn({ data: { record } }).catch(() => {});
-      })
-      .catch(() => {});
+export function mergeServerMonthIntoStore(messId: string, month: string, serverRecord: MessRecord) {
+  const existing = safeGet(`${MESS_STORE_PREFIX}${messId}`);
+  if (!existing) {
+    saveStoredMess(messId, serverRecord);
+    return;
+  }
+  try {
+    const parsed = JSON.parse(existing) as MessRecord;
+    const [y, mo] = month.split("-").map(Number) as [number, number];
+    const nextMo = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, "0")}`;
+    const start = `${month}-01`;
+    const end = `${nextMo}-01`;
+
+    const otherMeals = (parsed.meals ?? []).filter((m) => m.date < start || m.date >= end);
+    const otherExpenses = (parsed.expenses ?? []).filter((e) => e.date < start || e.date >= end);
+    const otherPayments = (parsed.payments ?? []).filter((p) => p.date < start || p.date >= end);
+
+    saveStoredMess(messId, {
+      mess: { ...parsed.mess, ...serverRecord.mess },
+      members: serverRecord.members,
+      meals: [...otherMeals, ...serverRecord.meals],
+      expenses: [...otherExpenses, ...serverRecord.expenses],
+      payments: [...otherPayments, ...serverRecord.payments],
+      notifications: serverRecord.notifications,
+    });
+  } catch {
+    saveStoredMess(messId, serverRecord);
   }
 }
 
@@ -693,13 +713,6 @@ export async function signUpAdmin(params: {
 
   saveStoredMess(messId, newRecord);
 
-  try {
-    const { syncMessToServerFn } = await import("./mess.functions");
-    await syncMessToServerFn({ data: { record: newRecord } });
-  } catch (err) {
-    console.warn("Failed to sync new mess to server:", err);
-  }
-
   accounts.push(newAccount);
   saveStoredAccounts(accounts);
 
@@ -708,6 +721,7 @@ export async function signUpAdmin(params: {
     email,
     name: params.name.trim(),
     messId,
+    memberId: adminMember.id,
     token: `adm_${Date.now()}_${Math.random().toString(36).slice(2)}`,
     inviteCode,
     createdAt: new Date().toISOString(),
@@ -742,13 +756,7 @@ export async function signInAdmin(params: {
   }
 
   const existingRecord = getStoredMess(account.messId);
-  if (existingRecord) {
-    import("./mess.functions")
-      .then(({ syncMessToServerFn }) => {
-        syncMessToServerFn({ data: { record: existingRecord } }).catch(() => {});
-      })
-      .catch(() => {});
-  }
+  const adminMember = existingRecord?.members.find((m) => m.role === "admin");
 
   const inviteCode = (existingRecord?.mess as unknown as { invite_code?: string })?.invite_code;
   const session: AdminSession = {
@@ -756,6 +764,7 @@ export async function signInAdmin(params: {
     email: account.email,
     name: account.name,
     messId: account.messId,
+    memberId: adminMember?.id ?? null,
     token: `adm_${Date.now()}_${Math.random().toString(36).slice(2)}`,
     inviteCode,
     createdAt: new Date().toISOString(),
@@ -915,11 +924,7 @@ export function addMemberToStore(messId: string, member: Partial<Member>): Membe
   return newMember;
 }
 
-export function updateMemberStatusInStore(
-  messId: string,
-  memberId: string,
-  status: MemberStatus,
-) {
+export function updateMemberStatusInStore(messId: string, memberId: string, status: MemberStatus) {
   const record = ensureStoredMess(messId);
   const target = record.members.find((m) => m.id === memberId);
   if (target) {
@@ -988,7 +993,11 @@ export function addExpenseToStore(messId: string, expense: Partial<Expense>): Ex
   return newExpense;
 }
 
-export function updateExpenseInStore(messId: string, expenseId: string, updates: Partial<Expense>): Expense | null {
+export function updateExpenseInStore(
+  messId: string,
+  expenseId: string,
+  updates: Partial<Expense>,
+): Expense | null {
   const record = ensureStoredMess(messId);
   const idx = record.expenses.findIndex((e) => e.id === expenseId);
   if (idx < 0) return null;

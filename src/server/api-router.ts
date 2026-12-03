@@ -4,31 +4,54 @@ import {
   generateInviteCode,
   generateSecureToken,
   generateUuid,
+  hashPassword,
   sha256,
   verifyJwtToken,
+  verifyPassword,
   type JwtClaims,
 } from "./auth-crypto.ts";
-import { dbRepo, isPostgresConfigured, type DbMess } from "./db.ts";
+import { checkDatabaseStatus, dbRepo, type DbMess } from "./db.ts";
 
 const startedAt = Date.now();
 
+function isOriginAllowed(request: Request, origin: string): boolean {
+  try {
+    const reqUrl = new URL(request.url);
+    if (origin === reqUrl.origin) return true;
+  } catch {
+    // ignore
+  }
+  const allowedEnv = process.env["CORS_ALLOWED_ORIGINS"];
+  if (allowedEnv) {
+    const list = allowedEnv
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.includes(origin)) return true;
+  }
+  if (origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) {
+    return true;
+  }
+  return false;
+}
+
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin");
-  return {
-    "Access-Control-Allow-Origin": origin || "*",
+  const headers: Record<string, string> = {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
     "Access-Control-Allow-Headers":
       "Content-Type, Authorization, X-Guest-Token, X-Requested-With, Accept",
-    ...(origin ? { "Access-Control-Allow-Credentials": "true" } : {}),
     "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
   };
+  if (origin && isOriginAllowed(request, origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+    headers["Access-Control-Allow-Credentials"] = "true";
+  }
+  return headers;
 }
 
-function jsonResponse(
-  request: Request,
-  body: unknown,
-  status = 200,
-): Response {
+function jsonResponse(request: Request, body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -38,11 +61,7 @@ function jsonResponse(
   });
 }
 
-function errResponse(
-  request: Request,
-  message: string,
-  status = 400,
-): Response {
+function errResponse(request: Request, message: string, status = 400): Response {
   return jsonResponse(request, { error: message }, status);
 }
 
@@ -76,6 +95,23 @@ function extractToken(request: Request): string | null {
 async function authenticate(request: Request): Promise<JwtClaims | null> {
   const token = extractToken(request);
   if (!token) return null;
+
+  const tokenHash = sha256(token);
+  const authSession = await dbRepo.getAuthSessionByTokenHash(tokenHash);
+  if (authSession) {
+    const now = Math.floor(Date.now() / 1000);
+    if (authSession.revoked || authSession.expires_at <= now) {
+      return null;
+    }
+    return {
+      userId: authSession.user_id,
+      role: authSession.role,
+      messId: authSession.mess_id,
+      memberId: authSession.member_id ?? undefined,
+      issuedAt: Math.floor(Date.now() / 1000),
+      expiresAt: authSession.expires_at,
+    };
+  }
 
   const jwtClaims = verifyJwtToken(token);
   if (jwtClaims) return jwtClaims;
@@ -155,20 +191,12 @@ async function computeSummary(messId: string, month: string) {
   };
 }
 
-async function buildWorkspacePayload(
-  mess: DbMess,
-  month: string,
-  claims: JwtClaims | null,
-) {
+async function buildWorkspacePayload(mess: DbMess, month: string, claims: JwtClaims | null) {
   const data = await computeSummary(mess.id, month);
   const isAdmin = claims?.role === "admin" && claims.messId === mess.id;
   const isGuestMember = !isAdmin && claims?.messId === mess.id;
   const myMemberId = claims?.memberId ?? null;
-  const notifications = await dbRepo.getNotifications(
-    mess.id,
-    myMemberId ?? undefined,
-    isAdmin,
-  );
+  const notifications = await dbRepo.getNotifications(mess.id, myMemberId ?? undefined, isAdmin);
 
   const visibleMess = isAdmin
     ? mess
@@ -195,6 +223,7 @@ async function buildWorkspacePayload(
     isGuestMember,
     own: myMemberId,
     myMemberId,
+    userId: claims?.userId ?? myMemberId ?? null,
   };
 }
 
@@ -210,12 +239,13 @@ export async function handleApiRequest(request: Request): Promise<Response> {
   try {
     // 0. Health check
     if (pathname === "/api/health" && method === "GET") {
+      const database = await checkDatabaseStatus();
       return jsonResponse(request, {
         status: "ok",
         service: "Shared Table Ledger API",
         framework: "TypeScript / Node.js",
         version: "2.0.0",
-        database: isPostgresConfigured() ? "postgresql" : "standalone",
+        database,
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
       });
     }
@@ -228,7 +258,9 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const body = await readJsonBody(request);
       if (!body) return errResponse(request, "Invalid JSON body", 400);
 
-      const email = String(body["email"] ?? "").trim().toLowerCase();
+      const email = String(body["email"] ?? "")
+        .trim()
+        .toLowerCase();
       const password = String(body["password"] ?? "");
       const name = String(body["name"] ?? "").trim();
       const messName = String(body["messName"] ?? "").trim() || "My Mess";
@@ -286,7 +318,7 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       await dbRepo.createUser({
         id: userId,
         email,
-        password_hash: sha256(password),
+        password_hash: hashPassword(password),
         name,
         mess_id: messId,
         role: "admin",
@@ -299,8 +331,21 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         messId,
         memberId,
       });
+      const expiresAt = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+      await dbRepo.createAuthSession({
+        id: generateUuid(),
+        token_hash: sha256(token),
+        user_id: userId,
+        mess_id: messId,
+        member_id: memberId,
+        role: "admin",
+        expires_at: expiresAt,
+        revoked: false,
+        created_at: nowIso,
+      });
 
       return jsonResponse(request, {
+        success: true,
         userId,
         email,
         name,
@@ -318,14 +363,16 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const body = await readJsonBody(request);
       if (!body) return errResponse(request, "Invalid JSON body", 400);
 
-      const email = String(body["email"] ?? "").trim().toLowerCase();
+      const email = String(body["email"] ?? "")
+        .trim()
+        .toLowerCase();
       const password = String(body["password"] ?? "");
       if (!email || !password) {
         return errResponse(request, "Email and password are required", 400);
       }
 
       const user = await dbRepo.getUserByEmail(email);
-      if (!user || user.password_hash !== sha256(password)) {
+      if (!user || !verifyPassword(password, user.password_hash)) {
         return errResponse(request, "Invalid email or password", 401);
       }
 
@@ -333,12 +380,25 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         dbRepo.getMessById(user.mess_id),
         dbRepo.getMembersByMessId(user.mess_id),
       ]);
-      const adminMember = members.find((m) => m.user_id === user.id);
+      const adminMember = members.find((m) => m.user_id === user.id || m.role === "admin");
       const token = createJwtToken({
         userId: user.id,
         role: user.role,
         messId: user.mess_id,
         memberId: adminMember?.id,
+      });
+      const nowIso = new Date().toISOString();
+      const expiresAt = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+      await dbRepo.createAuthSession({
+        id: generateUuid(),
+        token_hash: sha256(token),
+        user_id: user.id,
+        mess_id: user.mess_id,
+        member_id: adminMember?.id ?? null,
+        role: user.role,
+        expires_at: expiresAt,
+        revoked: false,
+        created_at: nowIso,
       });
 
       return jsonResponse(request, {
@@ -352,6 +412,15 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         inviteCode: mess?.invite_code ?? "",
         createdAt: user.created_at,
       });
+    }
+
+    // 2b. Auth: Logout (revoke active token)
+    if (pathname === "/api/auth/logout" && method === "POST") {
+      const token = extractToken(request);
+      if (token) {
+        await dbRepo.revokeSessionByToken(token, sha256(token));
+      }
+      return jsonResponse(request, { success: true });
     }
 
     // 3. Auth: Create Guest/Member Session
@@ -596,11 +665,16 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       if (name.length < 1 || name.length > 80) {
         return errResponse(request, "Member name must be between 1 and 80 characters.", 400);
       }
-      const phone = String(body["phone"] ?? "").trim().slice(0, 30);
-      const room = String(body["room"] ?? "").trim().slice(0, 30);
+      const phone = String(body["phone"] ?? "")
+        .trim()
+        .slice(0, 30);
+      const room = String(body["room"] ?? "")
+        .trim()
+        .slice(0, 30);
       const currentMembers = await dbRepo.getMembersByMessId(mess.id);
       const tones = ["mint", "peach", "lime", "cyan"] as const;
-      const tone = String(body["tone"] ?? "") || tones[currentMembers.length % tones.length] || "mint";
+      const tone =
+        String(body["tone"] ?? "") || tones[currentMembers.length % tones.length] || "mint";
       const id = generateUuid();
 
       await dbRepo.addMember({
@@ -626,7 +700,11 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const body = await readJsonBody(request);
       const status = String(body?.["status"] ?? "");
       if (status !== "active" && status !== "new" && status !== "left" && status !== "rejected") {
-        return errResponse(request, "Member status must be 'active', 'new', 'rejected', or 'left'.", 400);
+        return errResponse(
+          request,
+          "Member status must be 'active', 'new', 'rejected', or 'left'.",
+          400,
+        );
       }
       const target = await dbRepo.getMemberById(memberId);
       if (!target || target.mess_id !== mess.id) {
@@ -674,9 +752,12 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         const dinner = Number(row["dinner"] ?? 0);
         if (!member_id) continue;
         if (
-          breakfast < 0 || breakfast > 10 ||
-          lunch < 0 || lunch > 10 ||
-          dinner < 0 || dinner > 10
+          breakfast < 0 ||
+          breakfast > 10 ||
+          lunch < 0 ||
+          lunch > 10 ||
+          dinner < 0 ||
+          dinner > 10
         ) {
           return errResponse(request, "Meal count must be between 0 and 10 per slot.", 400);
         }
@@ -716,12 +797,24 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       }
       const amount = Number(body["amount"] ?? 0);
       if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
-        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+        return errResponse(
+          request,
+          "Amount must be greater than ৳0 and less than ৳10,000,000.",
+          400,
+        );
       }
-      const category = String(body["category"] ?? "").trim().slice(0, 60) || "Other";
-      const description = String(body["description"] ?? "").trim().slice(0, 300);
+      const category =
+        String(body["category"] ?? "")
+          .trim()
+          .slice(0, 60) || "Other";
+      const description = String(body["description"] ?? "")
+        .trim()
+        .slice(0, 300);
       const date = String(body["date"] ?? currentDate()).slice(0, 10);
-      const methodName = String(body["method"] ?? "Cash").trim().slice(0, 40) || "Cash";
+      const methodName =
+        String(body["method"] ?? "Cash")
+          .trim()
+          .slice(0, 40) || "Cash";
       const member_id =
         typeof body["member_id"] === "string" && body["member_id"].trim()
           ? body["member_id"].trim()
@@ -767,7 +860,11 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       }
       const amount = body["amount"] !== undefined ? Number(body["amount"]) : existing.amount;
       if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
-        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+        return errResponse(
+          request,
+          "Amount must be greater than ৳0 and less than ৳10,000,000.",
+          400,
+        );
       }
 
       await dbRepo.updateExpense({
@@ -825,7 +922,11 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const amount = Number(body["amount"] ?? 0);
       if (!member_id) return errResponse(request, "Member is required.", 400);
       if (!Number.isFinite(amount) || amount <= 0 || amount >= 10000000) {
-        return errResponse(request, "Amount must be greater than ৳0 and less than ৳10,000,000.", 400);
+        return errResponse(
+          request,
+          "Amount must be greater than ৳0 and less than ৳10,000,000.",
+          400,
+        );
       }
       const member = await dbRepo.getMemberById(member_id);
       if (!member || member.mess_id !== mess.id) {
@@ -839,9 +940,17 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         date: String(body["date"] ?? currentDate()).slice(0, 10),
         member_id,
         amount,
-        method: String(body["method"] ?? "Cash").trim().slice(0, 40) || "Cash",
-        kind: String(body["kind"] ?? "Deposit").trim().slice(0, 30) || "Deposit",
-        reference: String(body["reference"] ?? "").trim().slice(0, 100),
+        method:
+          String(body["method"] ?? "Cash")
+            .trim()
+            .slice(0, 40) || "Cash",
+        kind:
+          String(body["kind"] ?? "Deposit")
+            .trim()
+            .slice(0, 30) || "Deposit",
+        reference: String(body["reference"] ?? "")
+          .trim()
+          .slice(0, 100),
         created_at: new Date().toISOString(),
       });
       return jsonResponse(request, { success: true, id });
@@ -917,17 +1026,18 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const body = await readJsonBody(request);
       if (!body) return errResponse(request, "Invalid JSON body", 400);
 
-      const title = String(body["title"] ?? "").trim().slice(0, 120);
-      const message = String(body["message"] ?? "").trim().slice(0, 1000);
+      const title = String(body["title"] ?? "")
+        .trim()
+        .slice(0, 120);
+      const message = String(body["message"] ?? "")
+        .trim()
+        .slice(0, 1000);
       if (!title || !message) {
         return errResponse(request, "Title and message are required.", 400);
       }
       const rawType = String(body["type"] ?? "notice");
       const type =
-        rawType === "notice" ||
-        rawType === "reminder" ||
-        rawType === "alert" ||
-        rawType === "info"
+        rawType === "notice" || rawType === "reminder" || rawType === "alert" || rawType === "info"
           ? rawType
           : "notice";
 
@@ -1060,10 +1170,6 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     return errResponse(request, `Route not found: ${method} ${pathname}`, 404);
   } catch (err) {
     console.error("[API Error]", err);
-    return errResponse(
-      request,
-      err instanceof Error ? err.message : "Internal server error",
-      500,
-    );
+    return errResponse(request, err instanceof Error ? err.message : "Internal server error", 500);
   }
 }

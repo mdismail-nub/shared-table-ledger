@@ -299,13 +299,13 @@ describe("Security Regression Test Suite", () => {
 
       expect(guestWorkspace).not.toBeNull();
       // Must contain public broadcast
-      expect(
-        guestWorkspace?.notifications.some((n) => n.id === "notif_public_broadcast"),
-      ).toBe(true);
+      expect(guestWorkspace?.notifications.some((n) => n.id === "notif_public_broadcast")).toBe(
+        true,
+      );
       // MUST NOT contain member A's private notification
-      expect(
-        guestWorkspace?.notifications.some((n) => n.id === "notif_private_for_member_A"),
-      ).toBe(false);
+      expect(guestWorkspace?.notifications.some((n) => n.id === "notif_private_for_member_A")).toBe(
+        false,
+      );
     });
 
     it("sanitizes phone numbers and sensitive user IDs in public invite lookups", async () => {
@@ -453,10 +453,7 @@ describe("Security Regression Test Suite", () => {
       expect(queue.some((i) => (i.payload as { id?: string })?.id === testEntityId)).toBe(true);
 
       // User deletes the notification locally before reconnecting
-      const cancelled = await cancelPendingOperationsForEntity(
-        "mess_notifications",
-        testEntityId,
-      );
+      const cancelled = await cancelPendingOperationsForEntity("mess_notifications", testEntityId);
       expect(cancelled).toBeGreaterThanOrEqual(1);
 
       // Verify the operation was removed from the queue so sync cannot resurrect it

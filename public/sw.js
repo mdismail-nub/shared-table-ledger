@@ -53,6 +53,9 @@ self.addEventListener("fetch", (event) => {
   // Skip non-GET requests (handled by client IndexedDB queue)
   if (request.method !== "GET") return;
 
+  // Never intercept API routes so health checks and data requests always hit the live backend
+  if (url.pathname.startsWith("/api/")) return;
+
   // 1. Google Fonts: Cache-First
   if (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com") {
     event.respondWith(
@@ -159,8 +162,9 @@ self.addEventListener("fetch", (event) => {
           })
           .catch(() => null);
 
-        // Return cached immediately if found, otherwise await network
-        return cached || fetchPromise || new Response("", { status: 408 });
+        if (cached) return cached;
+        const networkResponse = await fetchPromise;
+        return networkResponse || new Response("", { status: 408 });
       }),
     );
     return;

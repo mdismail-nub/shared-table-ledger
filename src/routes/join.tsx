@@ -27,9 +27,9 @@ import {
   lookupMessInvitation,
   type InvitePayload,
 } from "@/lib/invite";
-import { cppApi } from "@/lib/api-client";
-import { getStoredMess, saveStoredMess, getAdminSession } from "@/lib/mess-store";
-import { setMemberSession, type Member } from "@/lib/data";
+import { apiClient } from "@/lib/api-client";
+import { getAdminSession } from "@/lib/mess-store";
+import { db, setMemberSession, type Member } from "@/lib/data";
 import { APP_LOGO } from "@/lib/logo";
 
 export const Route = createFileRoute("/join")({
@@ -224,96 +224,37 @@ function JoinMessPage() {
 
       let guestToken: string | undefined;
 
-      // 1. Try C++ Drogon REST Backend (when available)
-      if (cppApi.isAvailable()) {
-        try {
-          const cppSession = await cppApi.auth.createGuestSession(
-            isNewMember
-              ? {
-                  code: currentInvite.code,
-                  name: memberNameToUse,
-                  phone: phone.trim(),
-                  room: room.trim() || "Unassigned",
-                }
-              : {
-                  code: currentInvite.code,
-                  memberId: memberIdToUse,
-                },
-          );
-          if (cppSession.data?.token) {
-            if (cppSession.data.mess_id !== currentInvite.id) {
-              throw new Error("The invitation resolved to a different mess. Please try again.");
-            }
-            guestToken = cppSession.data.token;
-            if (cppSession.data.member_id) {
-              memberIdToUse = cppSession.data.member_id;
-            }
-          } else if (cppSession.isNetworkError === false && cppSession.error) {
-            // Only fall back to server-storage if C++ backend didn't reject a known code;
-            // if server-storage also lacks it, surface the C++ rejection message.
-            try {
-              const { createGuestSessionFn } = await import("@/lib/mess.functions");
-              const fallbackSession = await createGuestSessionFn({
-                data: isNewMember
-                  ? {
-                      code: currentInvite.code,
-                      name: memberNameToUse,
-                      phone: phone.trim(),
-                      room: room.trim() || "Unassigned",
-                    }
-                  : { code: currentInvite.code, memberId: memberIdToUse },
-              });
-              if (fallbackSession?.token && fallbackSession.messId === currentInvite.id) {
-                guestToken = fallbackSession.token;
-                if (fallbackSession.memberId) memberIdToUse = fallbackSession.memberId;
-              }
-            } catch {
-              // Ignore fallback miss and surface the authoritative C++ error below
-            }
-            if (!guestToken) {
-              throw new Error(cppSession.error);
-            }
-          }
-        } catch (err) {
-          if (
-            err instanceof Error &&
-            (err.message.includes("invalid or expired") ||
-              err.message.includes("different mess") ||
-              err.message.includes("no longer available"))
-          ) {
-            throw err;
-          }
-        }
-      }
-      if (isNewMember && guestToken && !memberIdToUse) {
-        throw new Error("The member service did not return the new member record.");
-      }
-
-      if (!guestToken) {
-        const { createGuestSessionFn } = await import("@/lib/mess.functions");
-        const sessionRes = await createGuestSessionFn({
-          data: isNewMember
+      if (apiClient.isAvailable()) {
+        const sessionRes = await apiClient.auth.createGuestSession(
+          isNewMember
             ? {
                 code: currentInvite.code,
                 name: memberNameToUse,
                 phone: phone.trim(),
                 room: room.trim() || "Unassigned",
               }
-            : { code: currentInvite.code, memberId: memberIdToUse },
-        });
-        if (!sessionRes?.token) {
-          throw new Error(
-            "This invitation could not be used. It may have expired or already been revoked.",
-          );
+            : {
+                code: currentInvite.code,
+                memberId: memberIdToUse,
+              },
+        );
+        if (sessionRes.data?.token) {
+          if (sessionRes.data.mess_id !== currentInvite.id) {
+            throw new Error("The invitation resolved to a different mess. Please try again.");
+          }
+          guestToken = sessionRes.data.token;
+          if (sessionRes.data.member_id) {
+            memberIdToUse = sessionRes.data.member_id;
+          }
+        } else if (sessionRes.isNetworkError === false && sessionRes.error) {
+          throw new Error(sessionRes.error);
         }
-        if (isNewMember && !sessionRes.memberId) {
-          throw new Error("The member service did not return the new member record.");
-        }
-        if (sessionRes.messId !== currentInvite.id) {
-          throw new Error("The invitation resolved to a different mess. Please try again.");
-        }
-        guestToken = sessionRes.token;
-        if (sessionRes.memberId) memberIdToUse = sessionRes.memberId;
+      }
+
+      if (!guestToken) {
+        throw new Error(
+          "Unable to reach the server to complete joining. Please check your internet connection.",
+        );
       }
 
       if (!memberIdToUse) {
@@ -341,7 +282,7 @@ function JoinMessPage() {
   };
 
   // Admin Quick Add Member
-  const handleAdminAddMember = (e: React.FormEvent) => {
+  const handleAdminAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inviteData) return;
     const cleanName = memberName.trim();
@@ -350,32 +291,28 @@ function JoinMessPage() {
       return;
     }
 
-    const currentRecord = getStoredMess(inviteData.id);
-    if (!currentRecord) return;
-
-    const newMemId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const tonePalette = ["mint", "peach", "lime", "cyan"] as const;
-    const assignedTone = tonePalette[currentRecord.members.length % tonePalette.length] || "mint";
-
-    const newMem: Member = {
-      id: newMemId,
-      user_id: null,
-      role: "member",
-      name: cleanName,
-      phone: phone.trim(),
-      room: room.trim() || "Unassigned",
-      joined: new Date().toISOString().slice(0, 10),
-      status: "active",
-      tone: assignedTone,
-    };
-
-    currentRecord.members.push(newMem);
-    saveStoredMess(inviteData.id, currentRecord);
-
-    toast.success(`Added ${cleanName} to members!`);
-    setMemberName("");
-    setRoom("");
-    setPhone("");
+    setBusy(true);
+    try {
+      const { data, error } = await db.from("mess_members").insert({
+        name: cleanName,
+        phone: phone.trim(),
+        room: room.trim() || "Unassigned",
+      });
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      if (data) {
+        setMembersList((prev) => [...prev, data as unknown as Member]);
+      }
+      await qc.invalidateQueries();
+      toast.success(`Added ${cleanName} to members!`);
+      setMemberName("");
+      setRoom("");
+      setPhone("");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (

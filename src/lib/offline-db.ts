@@ -105,18 +105,25 @@ export async function cacheWorkspaceToIndexedDB(
   month: string,
   data: unknown,
 ): Promise<void> {
+  const key = `${messId}_${month}`;
+  const record: CachedWorkspaceRecord = {
+    key,
+    messId,
+    month,
+    data,
+    savedAt: Date.now(),
+  };
+  memoryWorkspaces.set(key, record);
+
+  if (!isIndexedDBAvailable()) {
+    return;
+  }
+
   try {
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("workspaces", "readwrite");
       const store = tx.objectStore("workspaces");
-      const record: CachedWorkspaceRecord = {
-        key: `${messId}_${month}`,
-        messId,
-        month,
-        data,
-        savedAt: Date.now(),
-      };
       const req = store.put(record);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
@@ -130,20 +137,25 @@ export async function getCachedWorkspaceFromIndexedDB<T = unknown>(
   messId: string,
   month: string,
 ): Promise<T | null> {
+  const key = `${messId}_${month}`;
+  if (!isIndexedDBAvailable()) {
+    return (memoryWorkspaces.get(key)?.data as T) || null;
+  }
+
   try {
     const db = await openDatabase();
     return new Promise((resolve) => {
       const tx = db.transaction("workspaces", "readonly");
       const store = tx.objectStore("workspaces");
-      const req = store.get(`${messId}_${month}`);
+      const req = store.get(key);
       req.onsuccess = () => {
         const res = req.result as CachedWorkspaceRecord | undefined;
-        resolve((res?.data as T) || null);
+        resolve((res?.data as T) || (memoryWorkspaces.get(key)?.data as T) || null);
       };
-      req.onerror = () => resolve(null);
+      req.onerror = () => resolve((memoryWorkspaces.get(key)?.data as T) || null);
     });
   } catch {
-    return null;
+    return (memoryWorkspaces.get(key)?.data as T) || null;
   }
 }
 
@@ -293,6 +305,18 @@ export async function updateSyncQueueItemStatus(
   status: "pending" | "syncing" | "failed",
   error?: string,
 ): Promise<void> {
+  if (!isIndexedDBAvailable()) {
+    const item = memoryQueue.find((q) => q.id === id);
+    if (item) {
+      item.status = status;
+      if (status === "failed") {
+        item.retryCount = (item.retryCount || 0) + 1;
+        item.error = error || "Sync failed";
+      }
+    }
+    return;
+  }
+
   try {
     const db = await openDatabase();
     return new Promise((resolve) => {
@@ -326,6 +350,9 @@ export async function countPendingOperations(messId?: string): Promise<number> {
 
 export async function isEntityPendingSync(entityId: string): Promise<boolean> {
   if (!entityId) return false;
+  if (!isIndexedDBAvailable()) {
+    return memoryOfflineEntities.has(entityId);
+  }
   try {
     const db = await openDatabase();
     return new Promise((resolve) => {
@@ -404,6 +431,9 @@ export async function cancelPendingOperationsForEntity(
 }
 
 export async function getPendingEntityIds(): Promise<Set<string>> {
+  if (!isIndexedDBAvailable()) {
+    return new Set(memoryOfflineEntities.keys());
+  }
   try {
     const db = await openDatabase();
     return new Promise((resolve) => {

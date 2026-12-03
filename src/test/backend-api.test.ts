@@ -82,7 +82,11 @@ describe("TypeScript Backend API End-to-End", () => {
     // 4. Preview Mess by Invite Code
     const prevRes = await handleApiRequest(req(`/api/workspace/preview/${adminA.inviteCode}`));
     expect(prevRes.status).toBe(200);
-    const preview = (await prevRes.json()) as { id: string; name: string; members: Array<{ phone?: string }> };
+    const preview = (await prevRes.json()) as {
+      id: string;
+      name: string;
+      members: Array<{ phone?: string }>;
+    };
     expect(preview.id).toBe(adminA.messId);
     expect(preview.name).toBe("Shapla Mess");
     expect(preview.members[0]?.phone).toBeUndefined();
@@ -242,7 +246,12 @@ describe("TypeScript Backend API End-to-End", () => {
     const regB = await handleApiRequest(
       req("/api/auth/register", {
         method: "POST",
-        body: { email: "adminB@example.com", password: "password123", name: "Rafiq", messName: "Mess B" },
+        body: {
+          email: "adminB@example.com",
+          password: "password123",
+          name: "Rafiq",
+          messName: "Mess B",
+        },
       }),
     );
     const adminB = (await regB.json()) as { token: string };

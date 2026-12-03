@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import type { MessRecord } from "./mess-store";
+import type { WorkspacePayload } from "./workspace";
 
 function extractRequestToken(): string | undefined {
   try {
@@ -20,6 +21,28 @@ function extractRequestToken(): string | undefined {
   return undefined;
 }
 
+async function callInternalApi(
+  pathname: string,
+  options: { method?: string; body?: unknown; token?: string | undefined } = {},
+): Promise<{ status: number; data: Record<string, unknown> | null }> {
+  const { handleApiRequest } = await import("../server/api-router");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (options.token) {
+    headers["Authorization"] = `Bearer ${options.token}`;
+    headers["X-Guest-Token"] = options.token;
+  }
+  const req = new Request(`http://localhost:3000${pathname}`, {
+    method: options.method ?? "GET",
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  const res = await handleApiRequest(req);
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  return { status: res.status, data };
+}
+
 export const lookupMessByCodeFn = createServerFn({ method: "POST" })
   .validator((d: { code: string }) => {
     if (!/^\d{6}$/.test((d?.code || "").trim())) {
@@ -28,8 +51,30 @@ export const lookupMessByCodeFn = createServerFn({ method: "POST" })
     return d;
   })
   .handler(async ({ data }) => {
-    const { serverLookupMessByCode } = await import("./server-storage.server");
-    return serverLookupMessByCode(data.code);
+    const { dbRepo } = await import("../server/db");
+    const mess = await dbRepo.getMessByInviteCode(data.code.trim());
+    if (!mess) return null;
+    const members = await dbRepo.getMembersByMessId(mess.id);
+    const sanitizedMembers = members
+      .filter((m) => m.status !== "left" && m.status !== "rejected")
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        room: m.room,
+        tone: m.tone,
+        role: m.role,
+        status: m.status,
+      }));
+    return {
+      id: mess.id,
+      name: mess.name,
+      manager: mess.manager,
+      address: mess.address,
+      currency: mess.currency,
+      meal_categories: mess.meal_categories,
+      household_categories: mess.household_categories,
+      members: sanitizedMembers,
+    };
   });
 
 export const createGuestSessionFn = createServerFn({ method: "POST" })
@@ -42,37 +87,21 @@ export const createGuestSessionFn = createServerFn({ method: "POST" })
     },
   )
   .handler(async ({ data }) => {
-    const { serverJoinMessByCode, serverLookupMessByCode, createGuestToken } =
-      await import("./server-storage.server");
-    if (data.name?.trim()) {
-      const result = await serverJoinMessByCode({
-        code: data.code,
-        name: data.name.trim(),
-        ...(data.phone !== undefined ? { phone: data.phone } : {}),
-        ...(data.room !== undefined ? { room: data.room } : {}),
-      });
-      return {
-        token: result.token,
-        messId: result.messId,
-        role: "member" as const,
-        memberId: result.member.id,
-        member: result.member,
-      };
+    const res = await callInternalApi("/api/auth/guest-session", {
+      method: "POST",
+      body: data,
+    });
+    if (res.status >= 400 || !res.data) {
+      throw new Error(
+        String(res.data?.["error"] || "Unable to create member session for this code."),
+      );
     }
-
-    const lookup = await serverLookupMessByCode(data.code);
-    if (!lookup) {
-      throw new Error("Mess not found with that code.");
-    }
-    if (data.memberId) {
-      const member = lookup.members.find((candidate) => candidate.id === data.memberId);
-      if (!member || member.role !== "member") {
-        throw new Error("That member is not eligible to join this mess.");
-      }
-    }
-    const role = data.memberId ? "member" : "guest";
-    const token = createGuestToken(lookup.id, data.memberId, role);
-    return { token, messId: lookup.id, role, memberId: data.memberId };
+    return {
+      token: String(res.data["token"] ?? ""),
+      messId: String(res.data["mess_id"] ?? ""),
+      role: String(res.data["role"] ?? "guest") as "member" | "guest",
+      memberId: res.data["member_id"] ? String(res.data["member_id"]) : undefined,
+    };
   });
 
 export const createMessFn = createServerFn({ method: "POST" })
@@ -87,12 +116,57 @@ export const createMessFn = createServerFn({ method: "POST" })
     }) => d,
   )
   .handler(async ({ data }) => {
-    const { serverCreateMess } = await import("./server-storage.server");
-    const token = data.token || extractRequestToken();
-    return serverCreateMess({
-      ...data,
-      auth: token ? { userId: token, role: "admin" } : undefined,
+    const { dbRepo } = await import("../server/db");
+    const { createJwtToken, generateInviteCode, generateUuid } =
+      await import("../server/auth-crypto");
+    const messId = generateUuid();
+    const ownerId = data.owner_id || generateUuid();
+    const memberId = generateUuid();
+    const inviteCode = generateInviteCode();
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.slice(0, 10);
+
+    await dbRepo.createMess({
+      id: messId,
+      owner_id: ownerId,
+      name: data.name.trim(),
+      address: data.address?.trim() || "Dhaka, Bangladesh",
+      manager: data.manager.trim(),
+      start_day: 1,
+      currency: data.currency || "BDT (৳)",
+      invite_code: inviteCode,
+      show_invite_to_members: true,
+      created_at: nowIso,
     });
+
+    await dbRepo.addMember({
+      id: memberId,
+      mess_id: messId,
+      user_id: ownerId,
+      role: "admin",
+      name: data.manager.trim(),
+      phone: "",
+      room: "A-1",
+      joined: todayDate,
+      status: "active",
+      tone: "primary",
+      created_at: nowIso,
+    });
+
+    const token = createJwtToken({
+      userId: ownerId,
+      role: "admin",
+      messId,
+      memberId,
+    });
+
+    return {
+      id: messId,
+      name: data.name.trim(),
+      invite_code: inviteCode,
+      owner_id: ownerId,
+      token,
+    };
   });
 
 export const loadWorkspaceByCodeFn = createServerFn({ method: "POST" })
@@ -104,27 +178,28 @@ export const loadWorkspaceByCodeFn = createServerFn({ method: "POST" })
       token?: string | undefined;
     }) => d,
   )
-  .handler(async ({ data }) => {
-    const { serverGetWorkspace } = await import("./server-storage.server");
+  .handler(async ({ data }): Promise<WorkspacePayload | null> => {
     const token = data.token || extractRequestToken();
-    return serverGetWorkspace({
-      code: data.code,
-      month: data.month,
-      memberId: data.memberId,
+    const res = await callInternalApi("/api/workspace/by-code", {
+      method: "POST",
+      body: { code: data.code, month: data.month, token },
       token,
     });
+    if (res.status >= 400 || !res.data) return null;
+    return res.data as unknown as WorkspacePayload;
   });
 
 export const loadWorkspaceByIdFn = createServerFn({ method: "POST" })
   .validator((d: { messId: string; month: string; token?: string | undefined }) => d)
-  .handler(async ({ data }) => {
-    const { serverGetWorkspace } = await import("./server-storage.server");
+  .handler(async ({ data }): Promise<WorkspacePayload | null> => {
     const token = data.token || extractRequestToken();
-    return serverGetWorkspace({
-      messId: data.messId,
-      month: data.month,
+    if (!token) return null;
+    const res = await callInternalApi(`/api/workspace?month=${encodeURIComponent(data.month)}`, {
+      method: "GET",
       token,
     });
+    if (res.status >= 400 || !res.data) return null;
+    return res.data as unknown as WorkspacePayload;
   });
 
 export const saveRecordFn = createServerFn({ method: "POST" })
@@ -140,24 +215,80 @@ export const saveRecordFn = createServerFn({ method: "POST" })
     }) => d,
   )
   .handler(async ({ data }) => {
-    const { serverSaveRecord } = await import("./server-storage.server");
     const token = data.token || extractRequestToken();
-    return serverSaveRecord({
-      ...data,
-      token,
-    });
+    if (!token) {
+      return { error: "Unauthorized: You must be authenticated to perform modifications." };
+    }
+
+    let endpoint = "";
+    let method = "POST";
+    let body: unknown = data.payload;
+
+    if (data.table === "mess_expenses") {
+      if (data.action === "insert") {
+        endpoint = "/api/expenses";
+        method = "POST";
+      } else if (data.action === "update") {
+        endpoint = `/api/expenses/${encodeURIComponent(String(data.val ?? ""))}`;
+        method = "PUT";
+      } else if (data.action === "delete") {
+        endpoint = `/api/expenses/${encodeURIComponent(String(data.val ?? ""))}`;
+        method = "DELETE";
+        body = undefined;
+      }
+    } else if (data.table === "payments") {
+      if (data.action === "insert") {
+        endpoint = "/api/payments";
+        method = "POST";
+      } else if (data.action === "delete") {
+        endpoint = `/api/payments/${encodeURIComponent(String(data.val ?? ""))}`;
+        method = "DELETE";
+        body = undefined;
+      }
+    } else if (data.table === "mess_members") {
+      if (data.action === "insert") {
+        endpoint = "/api/members";
+        method = "POST";
+      } else if (data.action === "update") {
+        endpoint = `/api/members/${encodeURIComponent(String(data.val ?? ""))}/status`;
+        method = "PUT";
+      } else if (data.action === "delete") {
+        endpoint = `/api/members/${encodeURIComponent(String(data.val ?? ""))}`;
+        method = "DELETE";
+        body = undefined;
+      }
+    } else if (data.table === "mess_meals" && data.action === "upsert") {
+      endpoint = "/api/meals/daily";
+      method = "POST";
+      body = Array.isArray(data.payload) ? data.payload : [data.payload];
+    } else if (data.table === "mess_notifications") {
+      if (data.action === "insert") {
+        endpoint = "/api/notifications";
+        method = "POST";
+      } else if (data.action === "delete") {
+        endpoint = `/api/notifications/${encodeURIComponent(String(data.val ?? ""))}`;
+        method = "DELETE";
+        body = undefined;
+      }
+    } else if (data.table === "messes" && data.action === "update") {
+      endpoint = "/api/settings";
+      method = "PUT";
+    }
+
+    if (!endpoint) {
+      return { error: `Unsupported operation: ${data.table}.${data.action}` };
+    }
+
+    const res = await callInternalApi(endpoint, { method, body, token });
+    if (res.status >= 400) {
+      return { error: String(res.data?.["error"] || "Failed to save record.") };
+    }
+    return { ok: true };
   });
 
 export const syncMessToServerFn = createServerFn({ method: "POST" })
   .validator((d: { record: MessRecord; token?: string | undefined }) => d)
   .handler(async ({ data }) => {
-    const { serverSyncMessRecord, verifyGuestToken } = await import("./server-storage.server");
-    const token = data.token || extractRequestToken();
-    const verified = token ? verifyGuestToken(token) : null;
-    return serverSyncMessRecord(
-      data.record,
-      verified
-        ? { userId: verified.token, role: verified.role, messId: verified.messId }
-        : undefined,
-    );
+    void data;
+    return { ok: true };
   });

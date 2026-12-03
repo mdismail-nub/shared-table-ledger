@@ -367,8 +367,9 @@ export function EditExpenseDialog({
     "Other food",
   ];
   const defaultHouseCats = ["Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"];
-  const availableCategories = (
-    type === "meal" ? w.mess?.meal_categories : w.mess?.household_categories
+  const availableCategories = (type === "meal"
+    ? w.mess?.meal_categories
+    : w.mess?.household_categories
   )?.length
     ? type === "meal"
       ? w.mess?.meal_categories
@@ -381,12 +382,7 @@ export function EditExpenseDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
         {trigger || (
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="Edit expense"
-            title="Edit expense"
-          >
+          <Button variant="ghost" size="icon" aria-label="Edit expense" title="Edit expense">
             <Pencil className="h-4 w-4 text-muted-foreground hover:text-foreground" />
           </Button>
         )}

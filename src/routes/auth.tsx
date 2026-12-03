@@ -7,9 +7,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { pageMeta } from "@/lib/meta";
-import { signInAdmin, signUpAdmin, getAdminSession, setAdminSession } from "@/lib/mess-store";
-import { cppApi, isNetworkOrConnectionError } from "@/lib/api-client";
-import { createMessInviteLink } from "@/lib/invite";
+import {
+  signInAdmin,
+  signUpAdmin,
+  getAdminSession,
+  setAdminSession,
+  saveStoredMess,
+} from "@/lib/mess-store";
+import { apiClient, isNetworkOrConnectionError } from "@/lib/api-client";
 import { useQueryClient } from "@tanstack/react-query";
 
 export const Route = createFileRoute("/auth")({
@@ -21,30 +26,30 @@ export const Route = createFileRoute("/auth")({
 function AuthPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const [mode, setMode] = useState<"signin" | "signup">(() => {
-    if (typeof window === "undefined") return "signin";
-    return new URLSearchParams(window.location.search).get("mode") === "signup"
-      ? "signup"
-      : "signin";
-  });
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [busy, setBusy] = useState(false);
 
   // Form states
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [name, setName] = useState(() =>
-    typeof window === "undefined"
-      ? ""
-      : (new URLSearchParams(window.location.search).get("name") ?? ""),
-  );
-  const [messName, setMessName] = useState(() =>
-    typeof window === "undefined"
-      ? ""
-      : (new URLSearchParams(window.location.search).get("messName") ?? ""),
-  );
+  const [name, setName] = useState("");
+  const [messName, setMessName] = useState("");
   const [currency, setCurrency] = useState("BDT (৳)");
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("mode") === "signup") {
+      setMode("signup");
+    }
+    const queryName = params.get("name");
+    if (queryName) {
+      setName(queryName);
+    }
+    const queryMessName = params.get("messName");
+    if (queryMessName) {
+      setMessName(queryMessName);
+    }
+
     const session = getAdminSession();
     if (session) {
       navigate({ to: "/dashboard", replace: true });
@@ -55,53 +60,36 @@ function AuthPage() {
     e.preventDefault();
     setBusy(true);
     try {
-      const config = cppApi.getConfigStatus();
-      if (config.isProduction && !config.isConfigured) {
-        toast.error(config.errorMessage || "Production C++ backend is not configured.");
-        setBusy(false);
-        return;
-      }
-
-      // 1. Try C++ Drogon REST Backend
-      if (cppApi.isAvailable()) {
-        const cppRes = await cppApi.auth.login({ email, password });
-        if (cppRes.data && !cppRes.error) {
+      if (apiClient.isAvailable()) {
+        const res = await apiClient.auth.login({ email, password });
+        if (res.data && !res.error) {
           setAdminSession({
-            userId: cppRes.data.userId,
-            email: cppRes.data.email,
-            name: cppRes.data.name,
-            messId: cppRes.data.messId,
-            token: cppRes.data.token,
-            inviteCode: cppRes.data.inviteCode,
-            createdAt: cppRes.data.createdAt || new Date().toISOString(),
+            userId: res.data.userId,
+            email: res.data.email,
+            name: res.data.name,
+            messId: res.data.messId,
+            memberId: res.data.memberId ?? null,
+            token: res.data.token,
+            inviteCode: res.data.inviteCode,
+            createdAt: res.data.createdAt || new Date().toISOString(),
           });
           await qc.invalidateQueries();
-          toast.success(`Welcome back, ${cppRes.data.name}!`);
+          toast.success(`Welcome back, ${res.data.name}!`);
           navigate({ to: "/dashboard", replace: true });
           return;
         }
 
-        // In production, NEVER silently fall back to local storage
-        if (config.isProduction) {
-          toast.error(
-            cppRes.error ||
-              "Unable to reach the production C++ Drogon backend. Please check backend status.",
-          );
-          setBusy(false);
-          return;
-        }
-
-        if (cppRes.error && !cppRes.isNetworkError && !isNetworkOrConnectionError(cppRes.error)) {
-          toast.error(cppRes.error);
+        if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+          toast.error(res.error);
           setBusy(false);
           return;
         }
       }
 
-      // Local development fallback only
+      // Offline / network-unavailable fallback against locally cached credentials
       const session = await signInAdmin({ email, password });
       await qc.invalidateQueries();
-      toast.success(`Welcome back, ${session.name}! (Local Dev Mode)`);
+      toast.success(`Welcome back, ${session.name}! (Offline Mode)`);
       navigate({ to: "/dashboard", replace: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Sign-in failed. Please try again.");
@@ -113,16 +101,8 @@ function AuthPage() {
     e.preventDefault();
     setBusy(true);
     try {
-      const config = cppApi.getConfigStatus();
-      if (config.isProduction && !config.isConfigured) {
-        toast.error(config.errorMessage || "Production C++ backend is not configured.");
-        setBusy(false);
-        return;
-      }
-
-      // 1. Try C++ Drogon REST Backend
-      if (cppApi.isAvailable()) {
-        const cppRes = await cppApi.auth.register({
+      if (apiClient.isAvailable()) {
+        const res = await apiClient.auth.register({
           email,
           password,
           name,
@@ -130,43 +110,84 @@ function AuthPage() {
           currency,
         });
 
-        if (cppRes.data && !cppRes.error) {
-          const loginRes = await cppApi.auth.login({ email, password });
-          if (loginRes.data && !loginRes.error) {
-            setAdminSession({
-              userId: loginRes.data.userId,
-              email: loginRes.data.email,
-              name: loginRes.data.name,
-              messId: loginRes.data.messId,
-              token: loginRes.data.token,
-              inviteCode: loginRes.data.inviteCode,
-              createdAt: loginRes.data.createdAt || new Date().toISOString(),
-            });
-            await qc.invalidateQueries();
-            toast.success(`Admin account created for ${loginRes.data.name}! 🎉`);
-            navigate({ to: "/dashboard", replace: true });
-            return;
-          }
-        }
+        if (res.data && !res.error) {
+          const createdAt = res.data.createdAt || new Date().toISOString();
+          const inviteCode = res.data.inviteCode || "";
+          const adminMemberId = res.data.memberId || `mem_${res.data.userId.slice(0, 8)}`;
 
-        // In production, NEVER silently fall back to local storage
-        if (config.isProduction) {
-          toast.error(
-            cppRes.error ||
-              "Registration failed on the C++ Drogon backend. Please verify backend status.",
-          );
-          setBusy(false);
+          setAdminSession({
+            userId: res.data.userId,
+            email: res.data.email || email.trim().toLowerCase(),
+            name: res.data.name || name.trim(),
+            messId: res.data.messId,
+            memberId: adminMemberId,
+            token: res.data.token,
+            inviteCode,
+            createdAt,
+          });
+
+          saveStoredMess(res.data.messId, {
+            mess: {
+              id: res.data.messId,
+              owner_id: res.data.userId,
+              name: messName.trim(),
+              address: "",
+              manager: name.trim(),
+              start_day: 1,
+              currency,
+              invite_code: inviteCode,
+              show_invite_to_members: true,
+              meal_categories: [
+                "Rice",
+                "Vegetables",
+                "Fish & meat",
+                "Eggs",
+                "Cooking oil",
+                "Spices",
+                "Other food",
+              ],
+              household_categories: [
+                "Wi-Fi",
+                "Electricity",
+                "Gas",
+                "Water",
+                "Cleaning",
+                "Other household",
+              ],
+            },
+            members: [
+              {
+                id: adminMemberId,
+                user_id: res.data.userId,
+                role: "admin",
+                name: name.trim(),
+                phone: "",
+                room: "A-1",
+                joined: createdAt.slice(0, 10),
+                status: "active",
+                tone: "primary",
+              },
+            ],
+            meals: [],
+            expenses: [],
+            payments: [],
+            notifications: [],
+          });
+
+          await qc.invalidateQueries();
+          toast.success(`Admin account created for ${res.data.name || name.trim()}!`);
+          navigate({ to: "/dashboard", replace: true });
           return;
         }
 
-        if (cppRes.error && !cppRes.isNetworkError && !isNetworkOrConnectionError(cppRes.error)) {
-          toast.error(cppRes.error);
+        if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+          toast.error(res.error);
           setBusy(false);
           return;
         }
       }
 
-      // Local development fallback only
+      // Offline fallback when server is unreachable
       const session = await signUpAdmin({
         email,
         password,
@@ -175,30 +196,8 @@ function AuthPage() {
         currency,
       });
       await qc.invalidateQueries();
-      toast.success(`Admin account created for ${session.name}! 🎉`);
-      const code = session.inviteCode || "123456";
-      const inviteUrl = createMessInviteLink({
-        id: session.messId,
-        name: messName,
-        manager: name,
-        code,
-        currency,
-        memberCount: 1,
-        members: [
-          {
-            id: `mem_${session.userId.slice(0, 8)}`,
-            name,
-            role: "admin",
-            status: "active",
-            room: "A-1",
-          },
-        ],
-      });
-      if (typeof window !== "undefined") {
-        window.location.href = inviteUrl;
-      } else {
-        navigate({ to: "/join" });
-      }
+      toast.success(`Admin account created for ${session.name}! (Offline Mode)`);
+      navigate({ to: "/dashboard", replace: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Registration failed. Please try again.");
       setBusy(false);

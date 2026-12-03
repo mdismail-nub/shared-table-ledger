@@ -1,6 +1,6 @@
 import { Link, useRouterState, useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { Suspense, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   LayoutDashboard,
   Users,
@@ -45,19 +45,28 @@ const nav = [
 
 export function AppShell({ children }: { children: ReactNode }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
-  const [month, setMonth] = useState(currentMonth());
+  const [month, setMonth] = useState(currentMonth);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
   if (path === "/" || path === "/auth" || path.startsWith("/join")) return children;
+  const loadingFallback = (
+    <div className="grid min-h-screen place-items-center text-sm text-muted-foreground">
+      Loading your mess…
+    </div>
+  );
   return (
     <MonthContext.Provider value={{ month, setMonth }}>
-      <Suspense
-        fallback={
-          <div className="grid min-h-screen place-items-center text-sm text-muted-foreground">
-            Loading your mess…
-          </div>
-        }
-      >
-        <WorkspaceShell>{children}</WorkspaceShell>
-      </Suspense>
+      {mounted ? (
+        <Suspense fallback={loadingFallback}>
+          <WorkspaceShell>{children}</WorkspaceShell>
+        </Suspense>
+      ) : (
+        loadingFallback
+      )}
     </MonthContext.Provider>
   );
 }
@@ -70,6 +79,17 @@ function WorkspaceShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [more, setMore] = useState(false);
+
+  useEffect(() => {
+    const handleSyncComplete = () => {
+      qc.invalidateQueries();
+    };
+    window.addEventListener("mess-sync-complete", handleSyncComplete);
+    return () => {
+      window.removeEventListener("mess-sync-complete", handleSyncComplete);
+    };
+  }, [qc]);
+
   const months = recentMonths();
   const { setMonth } = useMonth();
   const active = (to: string) => path === to;

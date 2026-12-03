@@ -41,7 +41,7 @@ function createSupabaseAdminClient() {
 
   if (!realUrl || !realKey) {
     console.info(
-      "[Supabase] Server admin key not configured; operations will fall back to server-storage."
+      "[Supabase] Server admin key not configured; operations will fall back to server-storage.",
     );
   }
 

@@ -7,7 +7,7 @@ import {
   getInviteCodeFromSearch,
   lookupMessInvitation,
 } from "@/lib/invite";
-import { cppApi } from "@/lib/api-client";
+import { apiClient } from "@/lib/api-client";
 
 describe("Mess Invitation Link and Token System", () => {
   it("encodes and decodes invite payload with UTF-8 support", () => {
@@ -110,7 +110,7 @@ describe("Unified Invitation Lookup (URL Link vs Manual Entry)", () => {
   });
 
   it("1 & 2. resolves identical mess for URL link and manual code entry", async () => {
-    const previewSpy = vi.spyOn(cppApi.workspace, "previewMess").mockResolvedValue({
+    const previewSpy = vi.spyOn(apiClient.workspace, "previewMess").mockResolvedValue({
       data: {
         id: "mess_01",
         name: "Rose Garden Mess",
@@ -133,7 +133,7 @@ describe("Unified Invitation Lookup (URL Link vs Manual Entry)", () => {
       },
       error: null,
     });
-    vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
+    vi.spyOn(apiClient, "isAvailable").mockReturnValue(true);
 
     const url = createMessInviteLink({ code: "482910" });
     const extracted = getInviteCodeFromSearch(`?${url.split("?")[1]}`);
@@ -149,8 +149,8 @@ describe("Unified Invitation Lookup (URL Link vs Manual Entry)", () => {
   });
 
   it("3 & 4. rejects invalid, malformed, and expired/rotated invitation codes", async () => {
-    vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
-    vi.spyOn(cppApi.workspace, "previewMess").mockResolvedValue({
+    vi.spyOn(apiClient, "isAvailable").mockReturnValue(true);
+    vi.spyOn(apiClient.workspace, "previewMess").mockResolvedValue({
       data: null,
       error: "No mess found for that invitation code.",
     });
@@ -164,8 +164,8 @@ describe("Unified Invitation Lookup (URL Link vs Manual Entry)", () => {
   });
 
   it("5. preserves leading zeros in URL generation, extraction, and lookup", async () => {
-    vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
-    const previewSpy = vi.spyOn(cppApi.workspace, "previewMess").mockResolvedValue({
+    vi.spyOn(apiClient, "isAvailable").mockReturnValue(true);
+    const previewSpy = vi.spyOn(apiClient.workspace, "previewMess").mockResolvedValue({
       data: {
         id: "mess_zero",
         name: "Zero Lead Mess",
@@ -189,8 +189,8 @@ describe("Unified Invitation Lookup (URL Link vs Manual Entry)", () => {
   });
 
   it("6 & 7. works across page refresh and fresh browser/device with empty localStorage", async () => {
-    vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
-    vi.spyOn(cppApi.workspace, "previewMess").mockResolvedValue({
+    vi.spyOn(apiClient, "isAvailable").mockReturnValue(true);
+    vi.spyOn(apiClient.workspace, "previewMess").mockResolvedValue({
       data: {
         id: "mess_cross_device",
         name: "Cross Device Mess",

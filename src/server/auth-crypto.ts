@@ -10,10 +10,14 @@ export interface JwtClaims {
 }
 
 function getJwtSecret(): string {
-  return (
-    process.env["JWT_SECRET"] ||
-    "dev_secret_university_course_mess_manager_2026_default_key"
-  );
+  const configured = process.env["JWT_SECRET"]?.trim();
+  if (configured) return configured;
+
+  const g = globalThis as unknown as { __MESS_EPHEMERAL_JWT_SECRET__?: string };
+  if (!g.__MESS_EPHEMERAL_JWT_SECRET__) {
+    g.__MESS_EPHEMERAL_JWT_SECRET__ = crypto.randomBytes(32).toString("hex");
+  }
+  return g.__MESS_EPHEMERAL_JWT_SECRET__;
 }
 
 function base64UrlEncode(input: Buffer | string): string {
@@ -27,6 +31,34 @@ function base64UrlDecode(input: string): string {
 
 export function sha256(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash) return false;
+  if (storedHash.startsWith("scrypt$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    if (!salt || !hexHash) return false;
+    try {
+      const derived = crypto.scryptSync(password, salt, 64);
+      const expected = Buffer.from(hexHash, "hex");
+      return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy 64-char SHA-256 hex support for seeded demo fixture
+  const candidate = Buffer.from(sha256(password), "utf8");
+  const target = Buffer.from(storedHash, "utf8");
+  return candidate.length === target.length && crypto.timingSafeEqual(candidate, target);
 }
 
 export function generateUuid(): string {
@@ -64,10 +96,7 @@ export function createJwtToken(params: {
   }
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const signingInput = `${header}.${payload}`;
-  const sig = crypto
-    .createHmac("sha256", getJwtSecret())
-    .update(signingInput)
-    .digest("base64url");
+  const sig = crypto.createHmac("sha256", getJwtSecret()).update(signingInput).digest("base64url");
   return `${signingInput}.${sig}`;
 }
 

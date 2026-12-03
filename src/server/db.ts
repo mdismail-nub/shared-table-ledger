@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import postgres from "postgres";
-import { generateUuid } from "./auth-crypto.ts";
+import { generateUuid, hashPassword } from "./auth-crypto.ts";
 
 export interface DbUser {
   id: string;
@@ -99,6 +99,18 @@ export interface DbGuestSession {
   created_at: string;
 }
 
+export interface DbAuthSession {
+  id: string;
+  token_hash: string;
+  user_id: string;
+  mess_id: string;
+  member_id: string | null;
+  role: string;
+  expires_at: number;
+  revoked: boolean;
+  created_at: string;
+}
+
 interface LocalStore {
   users: DbUser[];
   messes: DbMess[];
@@ -108,6 +120,7 @@ interface LocalStore {
   payments: DbPayment[];
   notifications: DbNotification[];
   guestSessions: DbGuestSession[];
+  authSessions: DbAuthSession[];
 }
 
 const DEFAULT_MEAL_CATS = [
@@ -120,25 +133,232 @@ const DEFAULT_MEAL_CATS = [
   "Other food",
 ];
 
-const DEFAULT_HOUSE_CATS = [
-  "Wi-Fi",
-  "Electricity",
-  "Gas",
-  "Water",
-  "Cleaning",
-  "Other household",
-];
+const DEFAULT_HOUSE_CATS = ["Wi-Fi", "Electricity", "Gas", "Water", "Cleaning", "Other household"];
+
+interface GlobalStoreHolder {
+  __MESS_API_STORE__?: { path: string; store: LocalStore } | undefined;
+}
 
 function getLocalStorePath(): string {
-  return process.env["DATA_PATH"] || path.join(process.cwd(), ".data", "mess_store_api.json");
+  if (process.env["DATA_PATH"]) return process.env["DATA_PATH"];
+  if (process.env["VERCEL"] || process.env["AWS_LAMBDA_FUNCTION_NAME"]) {
+    return path.join("/tmp", ".data", "mess_store_api.json");
+  }
+  return path.join(process.cwd(), ".data", "mess_store_api.json");
+}
+
+function createInitialStore(): LocalStore {
+  const isTest = process.env["VITEST"] === "true" || process.env["TEST"] === "true";
+  if (isTest) {
+    return {
+      users: [],
+      messes: [],
+      members: [],
+      meals: [],
+      expenses: [],
+      payments: [],
+      notifications: [],
+      guestSessions: [],
+      authSessions: [],
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const todayDate = nowIso.slice(0, 10);
+  const currentMonth = nowIso.slice(0, 7);
+  const adminUserId = "usr_demo_admin_1";
+  const messId = "mess_demo_central_1";
+  const adminMemberId = "mem_admin";
+  const rahimId = "mem_rahim";
+  const tanvirId = "mem_tanvir";
+
+  return {
+    users: [
+      {
+        id: adminUserId,
+        email: "admin@mess.com",
+        password_hash: hashPassword("password123"),
+        name: "Mess Admin",
+        mess_id: messId,
+        role: "admin",
+        created_at: nowIso,
+      },
+    ],
+    messes: [
+      {
+        id: messId,
+        owner_id: adminUserId,
+        name: "Dhaka Central Mess",
+        address: "Block C, Bashundhara R/A, Dhaka",
+        manager: "Mess Admin",
+        start_day: 1,
+        currency: "BDT (৳)",
+        invite_code: "123456",
+        show_invite_to_members: true,
+        meal_categories: DEFAULT_MEAL_CATS,
+        household_categories: DEFAULT_HOUSE_CATS,
+        created_at: nowIso,
+      },
+    ],
+    members: [
+      {
+        id: adminMemberId,
+        mess_id: messId,
+        user_id: adminUserId,
+        role: "admin",
+        name: "Mess Admin",
+        phone: "01711-000000",
+        room: "A-1",
+        joined: todayDate,
+        status: "active",
+        tone: "primary",
+        created_at: nowIso,
+      },
+      {
+        id: rahimId,
+        mess_id: messId,
+        user_id: null,
+        role: "member",
+        name: "Rahim Uddin",
+        phone: "01711-234567",
+        room: "A-2",
+        joined: todayDate,
+        status: "active",
+        tone: "mint",
+        created_at: nowIso,
+      },
+      {
+        id: tanvirId,
+        mess_id: messId,
+        user_id: null,
+        role: "member",
+        name: "Tanvir Hasan",
+        phone: "01812-345678",
+        room: "B-1",
+        joined: todayDate,
+        status: "active",
+        tone: "peach",
+        created_at: nowIso,
+      },
+    ],
+    meals: [
+      {
+        id: "ml_demo_1",
+        mess_id: messId,
+        member_id: adminMemberId,
+        date: `${currentMonth}-01`,
+        breakfast: 1,
+        lunch: 1,
+        dinner: 1,
+      },
+      {
+        id: "ml_demo_2",
+        mess_id: messId,
+        member_id: rahimId,
+        date: `${currentMonth}-01`,
+        breakfast: 1,
+        lunch: 1,
+        dinner: 1,
+      },
+      {
+        id: "ml_demo_3",
+        mess_id: messId,
+        member_id: tanvirId,
+        date: `${currentMonth}-01`,
+        breakfast: 0,
+        lunch: 1,
+        dinner: 1,
+      },
+    ],
+    expenses: [
+      {
+        id: "exp_demo_1",
+        mess_id: messId,
+        date: `${currentMonth}-01`,
+        type: "meal",
+        category: "Rice",
+        description: "Miniket rice & daily bazar",
+        amount: 1850,
+        member_id: adminMemberId,
+        method: "Cash",
+        created_at: nowIso,
+      },
+      {
+        id: "exp_demo_2",
+        mess_id: messId,
+        date: `${currentMonth}-01`,
+        type: "household",
+        category: "Wi-Fi",
+        description: "Monthly fiber internet bill",
+        amount: 1200,
+        member_id: adminMemberId,
+        method: "bKash",
+        created_at: nowIso,
+      },
+    ],
+    payments: [
+      {
+        id: "pay_demo_1",
+        mess_id: messId,
+        date: `${currentMonth}-01`,
+        member_id: adminMemberId,
+        amount: 4000,
+        method: "Cash",
+        kind: "Deposit",
+        reference: "Monthly deposit",
+        created_at: nowIso,
+      },
+      {
+        id: "pay_demo_2",
+        mess_id: messId,
+        date: `${currentMonth}-01`,
+        member_id: rahimId,
+        amount: 3500,
+        method: "bKash",
+        kind: "Deposit",
+        reference: "Monthly deposit",
+        created_at: nowIso,
+      },
+      {
+        id: "pay_demo_3",
+        mess_id: messId,
+        date: `${currentMonth}-01`,
+        member_id: tanvirId,
+        amount: 3500,
+        method: "Nagad",
+        kind: "Deposit",
+        reference: "Monthly deposit",
+        created_at: nowIso,
+      },
+    ],
+    notifications: [
+      {
+        id: "ntf_demo_1",
+        mess_id: messId,
+        sender_id: adminMemberId,
+        recipient_id: null,
+        title: "Welcome to Mess Manager!",
+        message:
+          "Welcome everyone! You can view meals, bazar records, and monthly balances here anytime.",
+        type: "notice",
+        created_at: nowIso,
+      },
+    ],
+    guestSessions: [],
+    authSessions: [],
+  };
 }
 
 function readLocalStore(): LocalStore {
   const filePath = getLocalStorePath();
+  const holder = globalThis as unknown as GlobalStoreHolder;
+  if (holder.__MESS_API_STORE__ && holder.__MESS_API_STORE__.path === filePath) {
+    return holder.__MESS_API_STORE__.store;
+  }
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<LocalStore>;
-      return {
+      const loaded: LocalStore = {
         users: parsed.users ?? [],
         messes: parsed.messes ?? [],
         members: parsed.members ?? [],
@@ -147,25 +367,26 @@ function readLocalStore(): LocalStore {
         payments: parsed.payments ?? [],
         notifications: parsed.notifications ?? [],
         guestSessions: parsed.guestSessions ?? [],
+        authSessions: parsed.authSessions ?? [],
       };
+      holder.__MESS_API_STORE__ = { path: filePath, store: loaded };
+      return loaded;
     }
   } catch {
     // ignore corrupt file and reinitialize
   }
-  return {
-    users: [],
-    messes: [],
-    members: [],
-    meals: [],
-    expenses: [],
-    payments: [],
-    notifications: [],
-    guestSessions: [],
-  };
+  const initial = createInitialStore();
+  holder.__MESS_API_STORE__ = { path: filePath, store: initial };
+  if (initial.messes.length > 0) {
+    writeLocalStore(initial);
+  }
+  return initial;
 }
 
 function writeLocalStore(store: LocalStore): void {
   const filePath = getLocalStorePath();
+  const holder = globalThis as unknown as GlobalStoreHolder;
+  holder.__MESS_API_STORE__ = { path: filePath, store };
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify(store, null, 2), "utf8");
@@ -176,18 +397,24 @@ function writeLocalStore(store: LocalStore): void {
 
 let sqlClient: ReturnType<typeof postgres> | null = null;
 let migrationPromise: Promise<void> | null = null;
+let pgUnavailable = false;
 
 function getDatabaseUrl(): string | undefined {
   return process.env["DATABASE_URL"] || process.env["POSTGRES_URL"] || undefined;
 }
 
 export function isPostgresConfigured(): boolean {
-  return Boolean(getDatabaseUrl());
+  return Boolean(getDatabaseUrl()) && !pgUnavailable;
+}
+
+export async function checkDatabaseStatus(): Promise<"postgresql" | "standalone"> {
+  const sql = await getSql();
+  return sql ? "postgresql" : "standalone";
 }
 
 async function getSql(): Promise<ReturnType<typeof postgres> | null> {
   const url = getDatabaseUrl();
-  if (!url) return null;
+  if (!url || pgUnavailable) return null;
 
   if (!sqlClient) {
     const isLocal = url.includes("localhost") || url.includes("127.0.0.1");
@@ -195,18 +422,31 @@ async function getSql(): Promise<ReturnType<typeof postgres> | null> {
       ssl: isLocal ? false : "require",
       max: 5,
       idle_timeout: 20,
-      connect_timeout: 15,
+      connect_timeout: 2,
     });
   }
 
-  if (!migrationPromise) {
-    migrationPromise = runMigrations(sqlClient).catch((err) => {
-      migrationPromise = null;
-      throw err;
-    });
+  try {
+    if (!migrationPromise) {
+      migrationPromise = runMigrations(sqlClient);
+    }
+    await migrationPromise;
+    return sqlClient;
+  } catch (err) {
+    console.warn(
+      "[DB] PostgreSQL unreachable — falling back to standalone store:",
+      err instanceof Error ? err.message : String(err),
+    );
+    pgUnavailable = true;
+    migrationPromise = null;
+    try {
+      await sqlClient?.end({ timeout: 1 });
+    } catch {
+      // ignore cleanup error
+    }
+    sqlClient = null;
+    return null;
   }
-  await migrationPromise;
-  return sqlClient;
 }
 
 async function runMigrations(sql: ReturnType<typeof postgres>): Promise<void> {
@@ -314,6 +554,19 @@ async function runMigrations(sql: ReturnType<typeof postgres>): Promise<void> {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_users_email ON mess_users(email);
+
+    CREATE TABLE IF NOT EXISTS mess_auth_sessions (
+      id VARCHAR(64) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+      token_hash VARCHAR(128) NOT NULL UNIQUE,
+      user_id VARCHAR(64) NOT NULL,
+      mess_id VARCHAR(64) NOT NULL REFERENCES messes(id) ON DELETE CASCADE,
+      member_id VARCHAR(64) REFERENCES mess_members(id) ON DELETE CASCADE,
+      role VARCHAR(20) NOT NULL DEFAULT 'admin',
+      expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
+      revoked BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_token_hash ON mess_auth_sessions(token_hash);
   `);
 }
 
@@ -423,7 +676,10 @@ export const dbRepo = {
     writeLocalStore(store);
   },
 
-  async createMess(mess: Omit<DbMess, "meal_categories" | "household_categories"> & Partial<Pick<DbMess, "meal_categories" | "household_categories">>): Promise<DbMess> {
+  async createMess(
+    mess: Omit<DbMess, "meal_categories" | "household_categories"> &
+      Partial<Pick<DbMess, "meal_categories" | "household_categories">>,
+  ): Promise<DbMess> {
     const full: DbMess = {
       ...mess,
       meal_categories: mess.meal_categories ?? DEFAULT_MEAL_CATS,
@@ -624,9 +880,7 @@ export const dbRepo = {
       }));
     }
     const store = readLocalStore();
-    return store.meals.filter(
-      (m) => m.mess_id === messId && m.date >= start && m.date < end,
-    );
+    return store.meals.filter((m) => m.mess_id === messId && m.date >= start && m.date < end);
   },
 
   async upsertMeals(meals: Array<Omit<DbMeal, "id"> & { id?: string }>): Promise<void> {
@@ -650,7 +904,12 @@ export const dbRepo = {
       );
       if (idx >= 0) {
         const existing = store.meals[idx]!;
-        store.meals[idx] = { ...existing, breakfast: m.breakfast, lunch: m.lunch, dinner: m.dinner };
+        store.meals[idx] = {
+          ...existing,
+          breakfast: m.breakfast,
+          lunch: m.lunch,
+          dinner: m.dinner,
+        };
       } else {
         store.meals.push({ ...m, id: m.id || generateUuid() });
       }
@@ -980,9 +1239,72 @@ export const dbRepo = {
     const store = readLocalStore();
     const now = Math.floor(Date.now() / 1000);
     return (
-      store.guestSessions.find(
-        (s) => s.token === token && !s.revoked && s.expires_at > now,
-      ) ?? null
+      store.guestSessions.find((s) => s.token === token && !s.revoked && s.expires_at > now) ?? null
     );
+  },
+
+  async createAuthSession(session: DbAuthSession): Promise<void> {
+    const sql = await getSql();
+    if (sql) {
+      await sql`
+        INSERT INTO mess_auth_sessions (id, token_hash, user_id, mess_id, member_id, role, expires_at)
+        VALUES (${session.id}, ${session.token_hash}, ${session.user_id}, ${session.mess_id}, ${session.member_id}, ${session.role}, to_timestamp(${session.expires_at}))
+      `;
+      return;
+    }
+    const store = readLocalStore();
+    store.authSessions.push(session);
+    writeLocalStore(store);
+  },
+
+  async getAuthSessionByTokenHash(tokenHash: string): Promise<DbAuthSession | null> {
+    const sql = await getSql();
+    if (sql) {
+      const rows = await sql`
+        SELECT id, token_hash, user_id, mess_id, member_id, role, EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_epoch, revoked, created_at
+        FROM mess_auth_sessions
+        WHERE token_hash = ${tokenHash}
+        LIMIT 1
+      `;
+      const r = rows[0];
+      if (!r) return null;
+      return {
+        id: String(r["id"]),
+        token_hash: String(r["token_hash"]),
+        user_id: String(r["user_id"]),
+        mess_id: String(r["mess_id"]),
+        member_id: r["member_id"] ? String(r["member_id"]) : null,
+        role: String(r["role"] ?? "admin"),
+        expires_at: Number(r["expires_at_epoch"] ?? 0),
+        revoked: Boolean(r["revoked"] ?? false),
+        created_at: toIsoTimestamp(r["created_at"]),
+      };
+    }
+    const store = readLocalStore();
+    return store.authSessions.find((s) => s.token_hash === tokenHash) ?? null;
+  },
+
+  async revokeSessionByToken(token: string, tokenHash: string): Promise<void> {
+    const sql = await getSql();
+    if (sql) {
+      await sql`UPDATE mess_auth_sessions SET revoked = TRUE WHERE token_hash = ${tokenHash}`;
+      await sql`UPDATE mess_guest_sessions SET revoked = TRUE WHERE token = ${token}`;
+      return;
+    }
+    const store = readLocalStore();
+    let dirty = false;
+    for (const s of store.authSessions) {
+      if (s.token_hash === tokenHash) {
+        s.revoked = true;
+        dirty = true;
+      }
+    }
+    for (const s of store.guestSessions) {
+      if (s.token === token) {
+        s.revoked = true;
+        dirty = true;
+      }
+    }
+    if (dirty) writeLocalStore(store);
   },
 };

@@ -166,7 +166,7 @@ export interface MessInvitationLookupResult {
   code: string;
   memberCount?: number;
   members: InviteMemberSummary[];
-  source: "cpp" | "server" | "local";
+  source: "api" | "server" | "local";
 }
 
 /**
@@ -179,23 +179,22 @@ export async function lookupMessInvitation(code: string): Promise<MessInvitation
     throw new Error("Enter a valid 6-digit invitation code.");
   }
 
-  const { cppApi } = await import("./api-client");
-  const config = cppApi.getConfigStatus();
+  const { apiClient } = await import("./api-client");
 
-  // 1. Try C++ Drogon REST Backend first when available
-  if (cppApi.isAvailable()) {
+  // 1. Primary: TypeScript REST Backend
+  if (apiClient.isAvailable()) {
     try {
-      const cppRes = await cppApi.workspace.previewMess(clean);
-      if (cppRes.data && !cppRes.error) {
-        const activeMembers = (cppRes.data.members ?? []).filter(
+      const apiRes = await apiClient.workspace.previewMess(clean);
+      if (apiRes.data && !apiRes.error) {
+        const activeMembers = (apiRes.data.members ?? []).filter(
           (m) => m.status !== "left" && m.status !== "rejected",
         );
         return {
-          id: cppRes.data.id,
-          name: cppRes.data.name,
-          manager: cppRes.data.manager,
-          address: cppRes.data.address,
-          currency: cppRes.data.currency,
+          id: apiRes.data.id,
+          name: apiRes.data.name,
+          manager: apiRes.data.manager,
+          address: apiRes.data.address,
+          currency: apiRes.data.currency,
           code: clean,
           memberCount: activeMembers.filter((m) => m.status === "active").length,
           members: activeMembers.map((m) => ({
@@ -206,7 +205,7 @@ export async function lookupMessInvitation(code: string): Promise<MessInvitation
             role: m.role,
             status: m.status,
           })),
-          source: "cpp",
+          source: "api",
         };
       }
     } catch {
@@ -247,7 +246,7 @@ export async function lookupMessInvitation(code: string): Promise<MessInvitation
     // Fall through to local store fallback
   }
 
-  // 3. Check local mess store fallback (browser only)
+  // 3. Check local mess store fallback (browser/offline cache)
   if (typeof window !== "undefined") {
     const { findMessByInviteCode } = await import("./mess-store");
     const local = findMessByInviteCode(clean);
@@ -276,10 +275,6 @@ export async function lookupMessInvitation(code: string): Promise<MessInvitation
         source: "local",
       };
     }
-  }
-
-  if (config.isProduction && !config.isConfigured) {
-    throw new Error(config.errorMessage || "Production C++ backend is not configured.");
   }
 
   throw new Error(

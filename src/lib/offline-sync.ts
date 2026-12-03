@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { toast } from "sonner";
 import {
   getPendingSyncQueue,
@@ -6,12 +6,48 @@ import {
   updateSyncQueueItemStatus,
   countPendingOperations,
   getPendingEntityIds,
-  type QueuedSyncOperation,
 } from "./offline-db";
 import { saveRecordFn } from "./mess.functions";
-import { cppApi } from "./api-client";
+import { apiClient, getApiBaseUrl } from "./api-client";
+import type { Meal, MemberStatus, Mess } from "./data";
 
 type SyncListener = () => void;
+
+interface ExpenseSyncPayload {
+  id?: string;
+  date?: string;
+  type?: "meal" | "household";
+  category?: string;
+  description?: string;
+  amount?: number;
+  member_id?: string | null;
+  method?: string;
+}
+
+interface PaymentSyncPayload {
+  id?: string;
+  date: string;
+  member_id: string;
+  amount: number;
+  method?: string;
+  reference?: string;
+}
+
+interface MemberSyncPayload {
+  id?: string;
+  name: string;
+  phone?: string;
+  room?: string;
+  status?: MemberStatus;
+}
+
+interface NotificationSyncPayload {
+  id?: string;
+  title: string;
+  message: string;
+  type?: "notice" | "reminder" | "alert" | "info";
+  recipient_id?: string | null;
+}
 
 let isSyncInProgress = false;
 let lastSyncTimestamp: number | null = null;
@@ -28,25 +64,33 @@ function notifySyncListeners() {
 }
 
 /**
- * Check if the browser can actually reach the internet.
+ * Check if the browser can actually reach the backend API.
+ * Uses /api/health (excluded from Service Worker cache) so offline status is accurate.
  */
 export async function checkActualConnectivity(): Promise<boolean> {
   if (typeof window === "undefined") return true;
   if (!navigator.onLine) return false;
 
+  const baseUrl = getApiBaseUrl() ?? "";
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 2500) : null;
+
   try {
-    const res = await fetch("/favicon.png?_ping=" + Date.now(), {
-      method: "HEAD",
+    const res = await fetch(`${baseUrl}/api/health?_ping=${Date.now()}`, {
+      method: "GET",
       cache: "no-store",
+      ...(controller ? { signal: controller.signal } : {}),
     });
-    return res.ok || res.status === 304;
+    return res.ok;
   } catch {
     return false;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
 /**
- * Process all pending offline operations and synchronize with server.
+ * Process all pending offline operations and synchronize with the TypeScript backend.
  */
 export async function executePendingSync(
   messId?: string,
@@ -81,59 +125,93 @@ export async function executePendingSync(
       try {
         await updateSyncQueueItemStatus(item.id, "syncing");
 
-        // Primary: execute directly against C++ backend if available
-        if (cppApi.isAvailable()) {
-          let cppError: string | null = null;
+        if (apiClient.isAvailable()) {
+          let apiError: string | null = null;
+
           if (item.action === "insert") {
             if (item.table === "mess_expenses") {
-              const res = await cppApi.expenses.add(item.payload as any);
-              if (res.error) cppError = res.error;
+              const p = (item.payload || {}) as ExpenseSyncPayload;
+              const res = await apiClient.expenses.add({
+                date: p.date || new Date().toISOString().slice(0, 10),
+                type: p.type || "meal",
+                category: p.category || "General",
+                description: p.description || "",
+                amount: Number(p.amount || 0),
+                member_id: p.member_id ?? null,
+                method: p.method || "Cash",
+              });
+              if (res.error) apiError = res.error;
             } else if (item.table === "payments") {
-              const res = await cppApi.payments.record(item.payload as any);
-              if (res.error) cppError = res.error;
+              const p = (item.payload || {}) as PaymentSyncPayload;
+              const res = await apiClient.payments.record({
+                date: p.date,
+                member_id: p.member_id,
+                amount: Number(p.amount || 0),
+                method: p.method || "Cash",
+                reference: p.reference || "",
+              });
+              if (res.error) apiError = res.error;
             } else if (item.table === "mess_members") {
-              const res = await cppApi.members.add(item.payload as any);
-              if (res.error) cppError = res.error;
+              const p = (item.payload || {}) as MemberSyncPayload;
+              const res = await apiClient.members.add({
+                name: p.name,
+                ...(p.phone !== undefined ? { phone: p.phone } : {}),
+                ...(p.room !== undefined ? { room: p.room } : {}),
+              });
+              if (res.error) apiError = res.error;
             } else if (item.table === "mess_notifications") {
-              const res = await cppApi.notifications.send(item.payload as any);
-              if (res.error) cppError = res.error;
+              const p = (item.payload || {}) as NotificationSyncPayload;
+              const res = await apiClient.notifications.send({
+                title: p.title,
+                message: p.message,
+                ...(p.type !== undefined ? { type: p.type } : {}),
+                recipient_id: p.recipient_id ?? null,
+              });
+              if (res.error) apiError = res.error;
             }
           } else if (item.action === "upsert") {
             if (item.table === "mess_meals") {
-              const meals = Array.isArray(item.payload) ? item.payload : [item.payload];
-              const res = await cppApi.meals.upsertDaily(meals as any);
-              if (res.error) cppError = res.error;
+              const meals = (Array.isArray(item.payload) ? item.payload : [item.payload]) as Meal[];
+              const res = await apiClient.meals.upsertDaily(meals);
+              if (res.error) apiError = res.error;
             }
           } else if (item.action === "update") {
             if (item.table === "mess_members" && item.col === "id") {
-              const res = await cppApi.members.updateStatus(String(item.val), (item.payload as any)?.status);
-              if (res.error) cppError = res.error;
+              const p = (item.payload || {}) as Partial<MemberSyncPayload>;
+              if (p.status) {
+                const res = await apiClient.members.updateStatus(String(item.val), p.status);
+                if (res.error) apiError = res.error;
+              }
             } else if (item.table === "messes") {
-              const res = await cppApi.settings.update(item.payload as any);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.settings.update((item.payload || {}) as Partial<Mess>);
+              if (res.error) apiError = res.error;
             } else if (item.table === "mess_expenses" && item.col === "id") {
-              const res = await cppApi.expenses.update(String(item.val), item.payload as any);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.expenses.update(
+                String(item.val),
+                (item.payload || {}) as ExpenseSyncPayload,
+              );
+              if (res.error) apiError = res.error;
             }
           } else if (item.action === "delete") {
-            const targetId = String(item.val || (item.payload as any)?.id);
+            const payloadObj = item.payload as { id?: string } | undefined;
+            const targetId = String(item.val || payloadObj?.id || "");
             if (item.table === "mess_members") {
-              const res = await cppApi.members.delete(targetId);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.members.delete(targetId);
+              if (res.error) apiError = res.error;
             } else if (item.table === "mess_expenses") {
-              const res = await cppApi.expenses.delete(targetId);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.expenses.delete(targetId);
+              if (res.error) apiError = res.error;
             } else if (item.table === "payments") {
-              const res = await cppApi.payments.delete(targetId);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.payments.delete(targetId);
+              if (res.error) apiError = res.error;
             } else if (item.table === "mess_notifications") {
-              const res = await cppApi.notifications.delete(targetId);
-              if (res.error) cppError = res.error;
+              const res = await apiClient.notifications.delete(targetId);
+              if (res.error) apiError = res.error;
             }
           }
 
-          if (cppError) {
-            throw new Error(cppError);
+          if (apiError) {
+            throw new Error(apiError);
           }
         } else {
           const reqData: {
@@ -179,10 +257,15 @@ export async function executePendingSync(
     lastSyncTimestamp = Date.now();
 
     if (successCount > 0) {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("mess-sync-complete", { detail: { successCount, messId } }),
+        );
+      }
       toast.success(
         successCount === 1
-          ? "1 offline change synced successfully! 🎉"
-          : `${successCount} offline changes synced successfully! 🎉`,
+          ? "1 offline change synced successfully!"
+          : `${successCount} offline changes synced successfully!`,
       );
     }
 
@@ -215,14 +298,13 @@ export function registerBackgroundSync() {
 
 /**
  * React hook to observe online/offline status and pending sync count.
+ * Initializes with `true` so SSR and initial client hydration always match.
  */
 export function useOnlineStatus() {
-  const [isOnline, setIsOnline] = useState<boolean>(() => {
-    return typeof navigator !== "undefined" ? navigator.onLine : true;
-  });
+  const [isOnline, setIsOnline] = useState<boolean>(true);
   const [pendingCount, setPendingCount] = useState<number>(0);
-  const [isSyncing, setIsSyncing] = useState<boolean>(() => isSyncInProgress);
-  const [lastSync, setLastSync] = useState<number | null>(() => lastSyncTimestamp);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [lastSync, setLastSync] = useState<number | null>(null);
 
   const refreshCount = useCallback(async () => {
     const c = await countPendingOperations();
@@ -238,6 +320,22 @@ export function useOnlineStatus() {
   }, [refreshCount]);
 
   useEffect(() => {
+    let active = true;
+    const browserOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
+    setIsOnline(browserOnline);
+
+    if (browserOnline) {
+      checkActualConnectivity().then((reachable) => {
+        if (!active) return;
+        setIsOnline(reachable);
+        if (reachable) {
+          executePendingSync().then(() => {
+            if (active) refreshCount();
+          });
+        }
+      });
+    }
+
     const updateOnline = () => {
       setIsOnline(true);
       executePendingSync().then(() => refreshCount());
@@ -251,7 +349,6 @@ export function useOnlineStatus() {
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOffline);
 
-    // SW message listener for Background Sync trigger
     const messageHandler = (e: MessageEvent) => {
       if (e.data?.type === "BACKGROUND_SYNC_TRIGGER") {
         executePendingSync().then(() => refreshCount());
@@ -263,6 +360,7 @@ export function useOnlineStatus() {
     refreshCount();
 
     return () => {
+      active = false;
       window.removeEventListener("online", updateOnline);
       window.removeEventListener("offline", updateOffline);
       navigator.serviceWorker?.removeEventListener("message", messageHandler);

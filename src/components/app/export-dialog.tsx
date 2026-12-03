@@ -112,9 +112,7 @@ async function exportPdf(rows: ExportRow[], month: string, messName: string) {
     formatCurrencyPdf(r.shared),
     formatCurrencyPdf(r.due),
     formatCurrencyPdf(r.deposits),
-    r.balance < 0
-      ? `-${formatCurrencyPdf(Math.abs(r.balance))}`
-      : formatCurrencyPdf(r.balance),
+    r.balance < 0 ? `-${formatCurrencyPdf(Math.abs(r.balance))}` : formatCurrencyPdf(r.balance),
   ]);
 
   // Totals row
@@ -175,12 +173,9 @@ async function exportPdf(rows: ExportRow[], month: string, messName: string) {
 
   doc.setFontSize(7);
   doc.setTextColor(160, 160, 160);
-  doc.text(
-    "This is a computer-generated statement. No signature required.",
-    pageW / 2,
-    footerY,
-    { align: "center" },
-  );
+  doc.text("This is a computer-generated statement. No signature required.", pageW / 2, footerY, {
+    align: "center",
+  });
   doc.text(`Page 1`, pageW - margin, footerY, { align: "right" });
 
   doc.save(`mess-statement-${month}.pdf`);

@@ -4,7 +4,7 @@ import {
   currentMonth,
   useMonth,
   getMemberSession,
-  db,
+  setMemberSession,
   type Mess,
   type Member,
   type Meal,
@@ -15,10 +15,15 @@ import {
 } from "./data";
 import { buildLedger, mealRate } from "./accounting";
 import { supabase, isSupabaseConfigured } from "@/integrations/supabase/client";
-import { getAdminSession, getMessDataById, getMessDataByCode, saveStoredMess } from "./mess-store";
-import { loadWorkspaceByCodeFn, loadWorkspaceByIdFn } from "./mess.functions";
+import {
+  getAdminSession,
+  getMessDataById,
+  getMessDataByCode,
+  mergeServerMonthIntoStore,
+  MESS_STORE_PREFIX,
+} from "./mess-store";
 import { cacheWorkspaceToIndexedDB, getCachedWorkspaceFromIndexedDB } from "./offline-db";
-import { cppApi } from "./api-client";
+import { apiClient, isNetworkOrConnectionError } from "./api-client";
 
 export interface WorkspacePayload {
   mess: Mess;
@@ -55,104 +60,102 @@ function workspaceScope(): string {
   return "authenticated";
 }
 
+function hasStoredMess(messId: string): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return false;
+  try {
+    return !!localStorage.getItem(`${MESS_STORE_PREFIX}${messId}`);
+  } catch {
+    return false;
+  }
+}
+
 export const workspaceOptions = (month = currentMonth()) =>
   queryOptions<WorkspacePayload>({
     queryKey: ["workspace", workspaceScope(), month],
-    refetchInterval: 3000,
+    refetchInterval: 5000,
     refetchOnWindowFocus: true,
     queryFn: async (): Promise<WorkspacePayload> => {
+      const isOnline = typeof navigator === "undefined" || navigator.onLine;
       const memberSession = getMemberSession();
+
       if (memberSession?.code) {
-        let backendError =
-          cppApi.getConfigStatus().errorMessage || "Could not load the current mess workspace.";
-        // 1. Primary: C++ Drogon REST Backend (when available)
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.workspace.getWorkspaceByCode(
-              memberSession.code,
-              month,
-              memberSession.token,
-            );
-            if (cppRes.data && !cppRes.error) {
-              const fullRecord = {
-                mess: cppRes.data.mess,
-                members: (cppRes.data.members ?? []) as Member[],
-                meals: (cppRes.data.meals ?? []) as Meal[],
-                expenses: (cppRes.data.expenses ?? []) as Expense[],
-                payments: (cppRes.data.payments ?? []) as Payment[],
-                notifications: (cppRes.data.notifications ?? []) as NotificationItem[],
-              };
-              saveStoredMess(cppRes.data.mess.id, fullRecord);
-              cacheWorkspaceToIndexedDB(cppRes.data.mess.id, month, cppRes.data).catch(() => {});
-              return cppRes.data;
-            }
-            if (cppRes.error && cppApi.isProduction()) {
-              backendError = cppRes.error;
-              console.warn(`[Workspace C++ Error] ${cppRes.error}`);
-            }
-          } catch (err) {
-            if (cppApi.isProduction()) {
-              backendError = err instanceof Error ? err.message : "C++ backend request failed.";
-              console.warn("[Workspace C++ Connection Failed]", err);
-            }
-          }
-        }
-
-        if (cppApi.isProduction()) {
-          if (typeof navigator !== "undefined" && !navigator.onLine) {
-            const cachedWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
-              memberSession.messId || memberSession.code,
-              month,
-            );
-            if (cachedWs) return cachedWs;
-            throw new Error("You are offline and no cached mess workspace is available.");
-          }
-          throw new Error(backendError);
-        }
-
-        try {
-          const sRes = await loadWorkspaceByCodeFn({
-            data: {
+        if (isOnline && apiClient.isAvailable()) {
+          let activeToken = memberSession.token;
+          if (!activeToken) {
+            const refreshRes = await apiClient.auth.createGuestSession({
               code: memberSession.code,
-              month,
               memberId: memberSession.memberId || undefined,
-              token: memberSession.token,
-            },
-          });
-          if (sRes) {
-            const fullRecord = {
-              mess: sRes.mess,
-              members: (sRes.members ?? []) as Member[],
-              meals: (sRes.meals ?? []) as Meal[],
-              expenses: (sRes.expenses ?? []) as Expense[],
-              payments: (sRes.payments ?? []) as Payment[],
-              notifications: (sRes.notifications ?? []) as NotificationItem[],
-            };
-            saveStoredMess(sRes.mess.id, fullRecord);
-
-            const payload: WorkspacePayload = {
-              mess: sRes.mess,
-              members: (sRes.members ?? []) as Member[],
-              isAdmin: false,
-              meals: (sRes.meals ?? []) as Meal[],
-              expenses: (sRes.expenses ?? []) as Expense[],
-              payments: (sRes.payments ?? []) as Payment[],
-              summary: sRes.summary,
-              notifications: (sRes.notifications ?? []) as NotificationItem[],
-              userId: memberSession.memberId,
-            };
-            cacheWorkspaceToIndexedDB(sRes.mess.id, month, payload).catch(() => {});
-            return payload;
+              name: memberSession.memberName || undefined,
+            });
+            if (refreshRes.data?.token) {
+              activeToken = refreshRes.data.token;
+              setMemberSession({
+                ...memberSession,
+                messId: refreshRes.data.mess_id || memberSession.messId,
+                memberId: refreshRes.data.member_id ?? memberSession.memberId,
+                token: activeToken,
+              });
+            }
           }
-        } catch {
-          // ignore
+
+          let res = await apiClient.workspace.getWorkspaceByCode(
+            memberSession.code,
+            month,
+            activeToken,
+          );
+
+          // Retry once with a fresh guest session if server rejected a stale token
+          if (res.status === 401 && activeToken) {
+            const refreshRes = await apiClient.auth.createGuestSession({
+              code: memberSession.code,
+              memberId: memberSession.memberId || undefined,
+              name: memberSession.memberName || undefined,
+            });
+            if (refreshRes.data?.token) {
+              activeToken = refreshRes.data.token;
+              setMemberSession({
+                ...memberSession,
+                messId: refreshRes.data.mess_id || memberSession.messId,
+                memberId: refreshRes.data.member_id ?? memberSession.memberId,
+                token: activeToken,
+              });
+              res = await apiClient.workspace.getWorkspaceByCode(
+                memberSession.code,
+                month,
+                activeToken,
+              );
+            }
+          }
+
+          if (res.data && !res.error) {
+            mergeServerMonthIntoStore(res.data.mess.id, month, {
+              mess: res.data.mess,
+              members: (res.data.members ?? []) as Member[],
+              meals: (res.data.meals ?? []) as Meal[],
+              expenses: (res.data.expenses ?? []) as Expense[],
+              payments: (res.data.payments ?? []) as Payment[],
+              notifications: (res.data.notifications ?? []) as NotificationItem[],
+            });
+            cacheWorkspaceToIndexedDB(res.data.mess.id, month, res.data).catch(() => {});
+            return res.data;
+          }
+
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            throw new Error(res.error);
+          }
         }
 
+        // Offline / network-error fallback: return cached IndexedDB or local mess-store data
+        const cachedWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
+          memberSession.messId || memberSession.code,
+          month,
+        );
         const storeData = getMessDataByCode(
           memberSession.code,
           month,
           memberSession.memberId || undefined,
         );
+
         if (storeData) {
           const payload: WorkspacePayload = {
             mess: storeData.mess,
@@ -165,20 +168,14 @@ export const workspaceOptions = (month = currentMonth()) =>
             notifications: storeData.notifications,
             userId: memberSession.memberId,
           };
-          cacheWorkspaceToIndexedDB(storeData.mess.id, month, payload).catch(() => {});
           return payload;
         }
 
-        // Check offline IndexedDB cache if available
-        const cachedWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
-          memberSession.messId || memberSession.code,
-          month,
-        );
         if (cachedWs) {
           return cachedWs;
         }
 
-        // Safe fallback for memberSession to prevent crashes on network hiccups
+        // Safe minimal fallback so offline UI renders gracefully without crashing
         return {
           mess: {
             id: memberSession.messId || `mess_${memberSession.code}`,
@@ -238,167 +235,73 @@ export const workspaceOptions = (month = currentMonth()) =>
 
       const adminSession = getAdminSession();
       if (adminSession) {
-        let backendError =
-          cppApi.getConfigStatus().errorMessage || "Could not load the current mess workspace.";
-        // 1. Primary: C++ Drogon REST Backend (when available)
-        if (cppApi.isAvailable()) {
-          try {
-            const cppRes = await cppApi.workspace.getWorkspace(month);
-            if (cppRes.data && !cppRes.error) {
-              const fullRecord = {
-                mess: cppRes.data.mess,
-                members: (cppRes.data.members ?? []) as Member[],
-                meals: (cppRes.data.meals ?? []) as Meal[],
-                expenses: (cppRes.data.expenses ?? []) as Expense[],
-                payments: (cppRes.data.payments ?? []) as Payment[],
-                notifications: (cppRes.data.notifications ?? []) as NotificationItem[],
-              };
-              saveStoredMess(adminSession.messId, fullRecord);
-              if (cppRes.data.mess?.id && cppRes.data.mess.id !== adminSession.messId) {
-                saveStoredMess(cppRes.data.mess.id, fullRecord);
-              }
-              cacheWorkspaceToIndexedDB(adminSession.messId, month, cppRes.data).catch(() => {});
-              return cppRes.data;
-            }
-            if (cppRes.error && cppApi.isProduction()) {
-              backendError = cppRes.error;
-              console.warn(`[Admin Workspace C++ Error] ${cppRes.error}`);
-            }
-          } catch (err) {
-            if (cppApi.isProduction()) {
-              backendError = err instanceof Error ? err.message : "C++ backend request failed.";
-              console.warn("[Admin Workspace C++ Connection Failed]", err);
-            }
-          }
-        }
-
-        if (cppApi.isProduction()) {
-          if (typeof navigator !== "undefined" && !navigator.onLine) {
-            const cachedAdminWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
-              adminSession.messId,
-              month,
-            );
-            if (cachedAdminWs) return cachedAdminWs;
-            throw new Error("You are offline and no cached mess workspace is available.");
-          }
-          throw new Error(backendError);
-        }
-
-        try {
-          const sRes = await loadWorkspaceByIdFn({
-            data: { messId: adminSession.messId, month, token: adminSession.token },
-          });
-          if (sRes) {
+        if (isOnline && apiClient.isAvailable()) {
+          const res = await apiClient.workspace.getWorkspace(month);
+          if (res.data && !res.error) {
             const fullRecord = {
-              mess: sRes.mess,
-              members: (sRes.members ?? []) as Member[],
-              meals: (sRes.meals ?? []) as Meal[],
-              expenses: (sRes.expenses ?? []) as Expense[],
-              payments: (sRes.payments ?? []) as Payment[],
-              notifications: (sRes.notifications ?? []) as NotificationItem[],
+              mess: res.data.mess,
+              members: (res.data.members ?? []) as Member[],
+              meals: (res.data.meals ?? []) as Meal[],
+              expenses: (res.data.expenses ?? []) as Expense[],
+              payments: (res.data.payments ?? []) as Payment[],
+              notifications: (res.data.notifications ?? []) as NotificationItem[],
             };
-            saveStoredMess(adminSession.messId, fullRecord);
+            mergeServerMonthIntoStore(adminSession.messId, month, fullRecord);
+            if (res.data.mess?.id && res.data.mess.id !== adminSession.messId) {
+              mergeServerMonthIntoStore(res.data.mess.id, month, fullRecord);
+            }
+            cacheWorkspaceToIndexedDB(adminSession.messId, month, res.data).catch(() => {});
+            return res.data;
+          }
 
-            const payload: WorkspacePayload = {
-              mess: sRes.mess,
-              members: (sRes.members ?? []) as Member[],
+          if (res.error && !res.isNetworkError && !isNetworkOrConnectionError(res.error)) {
+            throw new Error(res.error);
+          }
+        }
+
+        // Offline / network-error fallback: prefer local mess-store if populated (reflects offline edits)
+        // or IndexedDB cached snapshot
+        const cachedAdminWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
+          adminSession.messId,
+          month,
+        );
+        if (hasStoredMess(adminSession.messId)) {
+          const storeData = getMessDataById(adminSession.messId, month);
+          if (storeData) {
+            return {
+              mess: storeData.mess,
+              members: storeData.members,
               isAdmin: true,
-              meals: (sRes.meals ?? []) as Meal[],
-              expenses: (sRes.expenses ?? []) as Expense[],
-              payments: (sRes.payments ?? []) as Payment[],
-              summary: sRes.summary,
-              notifications: (sRes.notifications ?? []) as NotificationItem[],
+              meals: storeData.meals,
+              expenses: storeData.expenses,
+              payments: storeData.payments,
+              summary: storeData.summary,
+              notifications: storeData.notifications,
               userId: adminSession.userId,
             };
-            cacheWorkspaceToIndexedDB(adminSession.messId, month, payload).catch(() => {});
-            return payload;
           }
-        } catch {
-          // ignore
         }
 
-        const storeData = getMessDataById(adminSession.messId, month);
-        if (storeData) {
+        if (cachedAdminWs) {
+          return cachedAdminWs;
+        }
+
+        const healedStoreData = getMessDataById(adminSession.messId, month);
+        if (healedStoreData) {
           const payload: WorkspacePayload = {
-            mess: storeData.mess,
-            members: storeData.members,
+            mess: healedStoreData.mess,
+            members: healedStoreData.members,
             isAdmin: true,
-            meals: storeData.meals,
-            expenses: storeData.expenses,
-            payments: storeData.payments,
-            summary: storeData.summary,
-            notifications: storeData.notifications,
+            meals: healedStoreData.meals,
+            expenses: healedStoreData.expenses,
+            payments: healedStoreData.payments,
+            summary: healedStoreData.summary,
+            notifications: healedStoreData.notifications,
             userId: adminSession.userId,
           };
           cacheWorkspaceToIndexedDB(adminSession.messId, month, payload).catch(() => {});
           return payload;
         }
-
-        // Check offline IndexedDB cache if available
-        const cachedAdminWs = await getCachedWorkspaceFromIndexedDB<WorkspacePayload>(
-          adminSession.messId,
-          month,
-        );
-        if (cachedAdminWs) {
-          return cachedAdminWs;
-        }
-
-        // Safe fallback for adminSession
-        return {
-          mess: {
-            id: adminSession.messId,
-            name: "My Mess",
-            manager: adminSession.name,
-            address: "Dhaka, Bangladesh",
-            start_day: 1,
-            currency: "BDT (৳)",
-            show_invite_to_members: true,
-            meal_categories: [
-              "Rice",
-              "Vegetables",
-              "Fish & meat",
-              "Eggs",
-              "Cooking oil",
-              "Spices",
-              "Other food",
-            ],
-            household_categories: [
-              "Wi-Fi",
-              "Electricity",
-              "Gas",
-              "Water",
-              "Cleaning",
-              "Other household",
-            ],
-            owner_id: adminSession.userId,
-          },
-          members: [
-            {
-              id: `mem_${adminSession.userId.slice(0, 8)}`,
-              user_id: adminSession.userId,
-              role: "admin",
-              name: adminSession.name,
-              phone: "",
-              room: "A-1",
-              joined: new Date().toISOString().slice(0, 10),
-              status: "active",
-              tone: "primary",
-            },
-          ],
-          isAdmin: true,
-          meals: [],
-          expenses: [],
-          payments: [],
-          summary: {
-            food: 0,
-            household: 0,
-            total_meals: 0,
-            deposits: 0,
-            active_members: 1,
-          },
-          notifications: [],
-          userId: adminSession.userId,
-        };
       }
 
       if (isSupabaseConfigured()) {
@@ -491,7 +394,6 @@ export function useWorkspace() {
   // Filter notifications: normal members only see broadcasts, notices sent specifically to them, or messages they sent
   const seenNotifKeys = new Set<string>();
   const notifications = rawNotifications.filter((n) => {
-    // Deduplicate by ID and recipient key to preserve distinct recipients
     const dedupeKey = `${n.id}_${n.recipient_id ?? "all"}_${n.title}_${n.created_at.slice(0, 16)}`;
     if (seenNotifKeys.has(dedupeKey)) return false;
     seenNotifKeys.add(dedupeKey);

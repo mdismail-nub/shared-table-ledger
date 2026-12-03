@@ -19,16 +19,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { pageMeta } from "@/lib/meta";
-import { useMe, db, getMemberSession, setMemberSession, clearMemberSession } from "@/lib/data";
-import {
-  getAdminSession,
-  setAdminSession,
-  saveStoredMess,
-  type AdminSession,
-} from "@/lib/mess-store";
-import { createMessFn } from "@/lib/mess.functions";
+import { useMe, getMemberSession, setMemberSession, clearMemberSession } from "@/lib/data";
+import { getAdminSession } from "@/lib/mess-store";
 import { createMessInviteLink, lookupMessInvitation } from "@/lib/invite";
-import { cppApi } from "@/lib/api-client";
+import { apiClient } from "@/lib/api-client";
 import welcome from "@/assets/onboard-welcome.png";
 import admin from "@/assets/role-admin.png";
 import member from "@/assets/role-member.png";
@@ -79,6 +73,9 @@ function Welcome() {
     setVerifying(true);
     try {
       const resolved = await lookupMessInvitation(clean);
+      const eligibleMembers = (resolved.members || []).filter(
+        (m) => m.role !== "admin" && m.status !== "left" && m.status !== "rejected",
+      );
       const info: MessLookupResult = {
         id: resolved.id,
         name: resolved.name,
@@ -102,17 +99,13 @@ function Welcome() {
           "Cleaning",
           "Other household",
         ],
-        members: (resolved.members || []).map((m) => ({
+        members: eligibleMembers.map((m) => ({
           id: m.id,
           name: m.name,
         })),
       };
       setMessInfo(info);
-      if (info.members && info.members.length > 0 && info.members[0]) {
-        setSelectedMemberId(info.members[0].id);
-      } else {
-        setSelectedMemberId("");
-      }
+      setSelectedMemberId(info.members[0]?.id ?? "");
       toast.success(`Mess found: ${info.name}`);
     } catch (err) {
       setMessInfo(null);
@@ -207,106 +200,14 @@ function Welcome() {
       if (step === "admin") {
         const name = String(f.get("name") ?? "").trim();
         const manager = String(f.get("manager") ?? "").trim();
-        const address = String(f.get("address") ?? "").trim();
 
         if (name.length < 2 || name.length > 80)
           throw new Error("Mess name must be between 2 and 80 characters.");
         if (manager.length < 1 || manager.length > 80) throw new Error("Please enter your name.");
 
-        if (cppApi.isProduction()) {
-          const query = new URLSearchParams({ mode: "signup", name: manager, messName: name });
-          window.location.assign(`/auth?${query.toString()}`);
-          return;
-        }
-
-        const res = await createMessFn({
-          data: {
-            name,
-            manager,
-            address: address.slice(0, 200),
-            currency: "BDT (৳)",
-          },
-        });
-
-        // Set admin session
-        const session: AdminSession = {
-          userId: res.owner_id,
-          email: `${manager.toLowerCase().replace(/\s+/g, "")}@mess.local`,
-          name: manager,
-          messId: res.id,
-          token: res.token,
-          createdAt: new Date().toISOString(),
-        };
-        setAdminSession(session);
-
-        const newMess = {
-          id: res.id,
-          owner_id: res.owner_id,
-          name,
-          address: address.slice(0, 200) || "Dhaka, Bangladesh",
-          manager,
-          start_day: 1,
-          currency: "BDT (৳)",
-          invite_code: res.invite_code,
-          show_invite_to_members: true,
-          meal_categories: [
-            "Rice",
-            "Vegetables",
-            "Fish & meat",
-            "Eggs",
-            "Cooking oil",
-            "Spices",
-            "Other food",
-          ],
-          household_categories: [
-            "Wi-Fi",
-            "Electricity",
-            "Gas",
-            "Water",
-            "Cleaning",
-            "Other household",
-          ],
-        };
-        const adminMember = {
-          id: `mem_${res.owner_id.slice(0, 8)}`,
-          user_id: res.owner_id,
-          role: "admin" as const,
-          name: manager,
-          phone: "",
-          room: "A-1",
-          joined: new Date().toISOString().slice(0, 10),
-          status: "active" as const,
-          tone: "primary" as const,
-        };
-        const createdRecord = {
-          mess: newMess,
-          members: [adminMember],
-          meals: [],
-          expenses: [],
-          payments: [],
-          notifications: [
-            {
-              id: `ntf_${Date.now()}`,
-              mess_id: res.id,
-              sender_id: adminMember.id,
-              recipient_id: null,
-              title: "Mess Created Successfully 🎉",
-              message: `Welcome to ${name}! Share your 6-digit invitation code (${res.invite_code}) with your housemates.`,
-              type: "notice" as const,
-              created_at: new Date().toISOString(),
-            },
-          ],
-        };
-        saveStoredMess(res.id, createdRecord);
-
-        setCreated(res.invite_code);
-        setCreatedMess({
-          id: res.id,
-          name,
-          manager,
-          code: res.invite_code,
-        });
-        setStep("done");
+        const query = new URLSearchParams({ mode: "signup", name: manager, messName: name });
+        window.location.assign(`/auth?${query.toString()}`);
+        return;
       } else {
         const cleanCode = code.replace(/\D/g, "").slice(0, 6);
         if (cleanCode.length !== 6)
@@ -316,6 +217,9 @@ function Welcome() {
           messInfo ??
           (await (async () => {
             const resolved = await lookupMessInvitation(cleanCode);
+            const eligibleMembers = (resolved.members || []).filter(
+              (m) => m.role !== "admin" && m.status !== "left" && m.status !== "rejected",
+            );
             return {
               id: resolved.id,
               name: resolved.name,
@@ -339,7 +243,7 @@ function Welcome() {
                 "Cleaning",
                 "Other household",
               ],
-              members: (resolved.members || []).map((m) => ({
+              members: eligibleMembers.map((m) => ({
                 id: m.id,
                 name: m.name,
               })),
@@ -350,9 +254,8 @@ function Welcome() {
         let guestToken: string | undefined;
         let resolvedMemberId = selectedMember ? selectedMember.id : null;
 
-        // Create guest session on C++ Drogon backend if available
-        if (cppApi.isAvailable()) {
-          const guestRes = await cppApi.auth.createGuestSession({
+        if (apiClient.isAvailable()) {
+          const guestRes = await apiClient.auth.createGuestSession({
             code: cleanCode,
             ...(selectedMember ? { memberId: selectedMember.id } : {}),
           });

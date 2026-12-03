@@ -145,11 +145,11 @@ export function activateAppUpdate() {
  * React hook to observe PWA state (installability, standalone mode, updates).
  */
 export function usePwa() {
-  const [state, setState] = useState(() => ({
-    isInstallable: !!deferredPrompt,
-    isStandalone: isStandaloneMode(),
-    hasUpdate: isUpdateAvailable,
-  }));
+  const [state, setState] = useState({
+    isInstallable: false,
+    isStandalone: false,
+    hasUpdate: false,
+  });
 
   useEffect(() => {
     const handler = () => {
@@ -160,6 +160,7 @@ export function usePwa() {
       });
     };
 
+    handler();
     listeners.add(handler);
     return () => {
       listeners.delete(handler);

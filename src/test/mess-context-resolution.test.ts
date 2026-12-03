@@ -16,7 +16,7 @@ import {
 } from "@/lib/mess-store";
 import { db, useInviteCode } from "@/lib/data";
 import { serverSaveRecord } from "@/lib/server-storage.server";
-import { cppApi } from "@/lib/api-client";
+import { apiClient } from "@/lib/api-client";
 import { workspaceOptions } from "@/lib/workspace";
 
 describe("Mess Context Resolution & Operation Reliability Suite", () => {
@@ -128,21 +128,20 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
     });
   });
 
-  describe("3. Frontend db operations with C++ API delegation", () => {
+  describe("3. Frontend db operations with TypeScript API delegation", () => {
     it("loads the current invite code from the backend instead of a stale login session", async () => {
       setAdminSession({
         userId: "usr_admin_1",
         email: "admin@test.com",
         name: "Admin User",
-        messId: "mess_cpp_123",
+        messId: "mess_api_123",
         token: "mock_jwt_token",
         inviteCode: "111111",
         createdAt: "2026-11-17",
       });
 
-      vi.spyOn(cppApi, "isAvailable").mockReturnValue(true);
-      vi.spyOn(cppApi, "isProduction").mockReturnValue(false);
-      const getInviteCodeSpy = vi.spyOn(cppApi.settings, "getInviteCode").mockResolvedValue({
+      vi.spyOn(apiClient, "isAvailable").mockReturnValue(true);
+      const getInviteCodeSpy = vi.spyOn(apiClient.settings, "getInviteCode").mockResolvedValue({
         data: { success: true, code: "222222" },
         error: null,
       });
@@ -181,9 +180,9 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
       expect(messAKey).not.toEqual(messBKey);
     });
 
-    it("db.from('mess_expenses').insert dispatches to cppApi when available", async () => {
-      const addSpy = vi.spyOn(cppApi.expenses, "add").mockResolvedValue({
-        data: { success: true, id: "exp_cpp_mock_123" },
+    it("db.from('mess_expenses').insert dispatches to apiClient when available", async () => {
+      const addSpy = vi.spyOn(apiClient.expenses, "add").mockResolvedValue({
+        data: { success: true, id: "exp_api_mock_123" },
         error: null,
       });
 
@@ -191,7 +190,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         userId: "usr_admin_1",
         email: "admin@test.com",
         name: "Admin User",
-        messId: "mess_cpp_123",
+        messId: "mess_api_123",
         token: "mock_jwt_token",
         createdAt: "2026-11-17",
       });
@@ -210,12 +209,12 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         }),
       );
       expect(res.error).toBeNull();
-      expect((res.data as unknown as { id: string }).id).toBe("exp_cpp_mock_123");
+      expect((res.data as unknown as { id: string }).id).toBe("exp_api_mock_123");
     });
 
-    it("db.from('payments').insert dispatches to cppApi when available", async () => {
-      const recordSpy = vi.spyOn(cppApi.payments, "record").mockResolvedValue({
-        data: { success: true, id: "pay_cpp_mock_456" },
+    it("db.from('payments').insert dispatches to apiClient when available", async () => {
+      const recordSpy = vi.spyOn(apiClient.payments, "record").mockResolvedValue({
+        data: { success: true, id: "pay_api_mock_456" },
         error: null,
       });
 
@@ -223,7 +222,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         userId: "usr_admin_1",
         email: "admin@test.com",
         name: "Admin User",
-        messId: "mess_cpp_123",
+        messId: "mess_api_123",
         token: "mock_jwt_token",
         createdAt: "2026-11-17",
       });
@@ -241,11 +240,11 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         }),
       );
       expect(res.error).toBeNull();
-      expect((res.data as unknown as { id: string }).id).toBe("pay_cpp_mock_456");
+      expect((res.data as unknown as { id: string }).id).toBe("pay_api_mock_456");
     });
 
-    it("db.from('mess_meals').upsert dispatches to cppApi when available", async () => {
-      const upsertSpy = vi.spyOn(cppApi.meals, "upsertDaily").mockResolvedValue({
+    it("db.from('mess_meals').upsert dispatches to apiClient when available", async () => {
+      const upsertSpy = vi.spyOn(apiClient.meals, "upsertDaily").mockResolvedValue({
         data: { success: true, count: 1 },
         error: null,
       });
@@ -254,7 +253,7 @@ describe("Mess Context Resolution & Operation Reliability Suite", () => {
         userId: "usr_admin_1",
         email: "admin@test.com",
         name: "Admin User",
-        messId: "mess_cpp_123",
+        messId: "mess_api_123",
         token: "mock_jwt_token",
         createdAt: "2026-11-17",
       });

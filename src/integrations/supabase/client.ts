@@ -36,12 +36,15 @@ function createSupabaseFetch(supabaseUrl: string, supabaseKey: string): typeof f
       // Do not attempt network calls to non-existent placeholder domains
       return Promise.resolve(
         new Response(
-          JSON.stringify({ data: null, error: { message: "Supabase not configured; using C++ Drogon backend." } }),
+          JSON.stringify({
+            data: null,
+            error: { message: "Supabase not configured; using built-in TypeScript backend." },
+          }),
           {
             status: 200,
             headers: { "Content-Type": "application/json" },
-          }
-        )
+          },
+        ),
       );
     }
     const headers = new Headers(
@@ -86,7 +89,7 @@ function createSupabaseClient() {
 
   if ((!realUrl || !realKey) && typeof window !== "undefined") {
     console.info(
-      "[Supabase] Supabase env variables not configured for this domain; running in standalone mode."
+      "[Supabase] Supabase env variables not configured for this domain; running in standalone mode.",
     );
   }
 
