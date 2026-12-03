@@ -30,6 +30,21 @@ export interface WorkspacePayload {
   summary: Summary;
   notifications: NotificationItem[];
   userId: string | null;
+  ledger?: WorkspaceLedgerEntry[];
+}
+
+export interface WorkspaceLedgerEntry {
+  id: string;
+  name: string;
+  status: Member["status"];
+  room: string;
+  tone: Member["tone"];
+  meals: number;
+  mealCost: number;
+  shared: number;
+  due: number;
+  deposits: number;
+  balance: number;
 }
 
 function workspaceScope(): string {
@@ -459,12 +474,14 @@ export function useWorkspace() {
   const meals = (data?.meals ?? []) as Meal[];
   const payments = (data?.payments ?? []) as Payment[];
   const rawNotifications = (data?.notifications ?? []) as NotificationItem[];
-  const ledger = buildLedger(members, meals, payments, rate, shared);
+  const ledger = data?.ledger ?? buildLedger(members, meals, payments, rate, shared);
 
   const targetUserId = data?.userId || (!data?.isAdmin ? getMemberSession()?.memberId : null);
-  const own = ledger.find((m) =>
+  const ownMember = members.find((m) =>
     targetUserId ? m.id === targetUserId || m.user_id === targetUserId : false,
   );
+  const ownLedger = ownMember ? ledger.find((m) => m.id === ownMember.id) : undefined;
+  const own = ownMember ? { ...ownMember, ...ownLedger } : undefined;
 
   const myMemberId =
     own?.id ||

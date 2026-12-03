@@ -7,11 +7,14 @@
 #include "../services/AccountingEngine.h"
 #include "../services/AuthService.h"
 #include "../services/DomainServices.h"
+#include "../services/WorkspaceService.h"
 #include "../utils/Crypto.h"
+#include "../utils/DateUtils.h"
 #include "../utils/JwtHelper.h"
 #include "../utils/CsvHelper.h"
 #include "../validators/InputValidator.h"
 #include "../repositories/DatabaseManager.h"
+#include "../models/Payment.h"
 
 using namespace mess_manager;
 
@@ -466,6 +469,29 @@ void testMemberJoinVerificationAndMessagingAuthorization() {
         mess.id, firstMemberId, admin.id, "Verified", "Allowed message", "notice"
     );
     TEST_ASSERT(verifiedMessage.first, "Verified member can message the mess admin");
+
+    models::Payment memberPayment;
+    memberPayment.id = utils::Crypto::generateUuid();
+    memberPayment.messId = mess.id;
+    memberPayment.memberId = firstMemberId;
+    memberPayment.date = utils::DateUtils::getCurrentLocalDate();
+    memberPayment.amount = 1234.0;
+    TEST_ASSERT(db.addPayment(memberPayment), "Member payment is persisted");
+
+    const auto memberClaims = auth.verifyAuth(firstSession->token);
+    const auto memberWorkspace = services::WorkspaceService::getWorkspace(
+        mess.id,
+        utils::DateUtils::getCurrentLocalDate().substr(0, 7),
+        memberClaims
+    );
+    TEST_ASSERT(memberWorkspace.has_value(), "Member workspace is loaded");
+    TEST_ASSERT(memberWorkspace->payments.empty(), "Member workspace hides the raw payment stream");
+    TEST_ASSERT(
+        memberWorkspace->ledger.size() == 1 &&
+            memberWorkspace->ledger[0].memberId == firstMemberId &&
+            doubleEquals(memberWorkspace->ledger[0].deposits, 1234.0),
+        "Member workspace returns only the caller's accurate ledger row"
+    );
 
     const auto adminMessage = services::NotificationService::sendNotification(
         mess.id, admin.id, firstMemberId, "Admin reply", "Allowed reply", "notice"
