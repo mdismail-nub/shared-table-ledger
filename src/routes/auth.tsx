@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Loader2, ArrowLeft, Mail, Lock, User, Home, ShieldCheck, Sparkles } from "lucide-react";
 import { APP_LOGO } from "@/lib/logo";
@@ -14,7 +14,7 @@ import {
   setAdminSession,
   saveStoredMess,
 } from "@/lib/mess-store";
-import { apiClient, isNetworkOrConnectionError } from "@/lib/api-client";
+import { apiClient, getApiBaseUrl, isNetworkOrConnectionError } from "@/lib/api-client";
 import { useQueryClient } from "@tanstack/react-query";
 
 export const Route = createFileRoute("/auth")({
@@ -28,6 +28,8 @@ function AuthPage() {
   const qc = useQueryClient();
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [busy, setBusy] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const googleExchangeStarted = useRef(false);
 
   // Form states
   const [email, setEmail] = useState("");
@@ -50,10 +52,113 @@ function AuthPage() {
       setMessName(queryMessName);
     }
 
+    const errorParam = params.get("error");
+    if (errorParam) {
+      const messages: Record<string, string> = {
+        google_not_configured:
+          "Google sign-in is not set up yet. Please sign in with email, or ask the admin to finish Google setup.",
+        google_cancelled: "Google sign-in was cancelled. You can try again or use email.",
+        google_failed: "Google sign-in failed. Please try again or sign in with email.",
+      };
+      toast.error(messages[errorParam] ?? "Sign-in failed. Please try again.");
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+
+    const googleCode = params.get("google_code");
+    if (googleCode && !googleExchangeStarted.current) {
+      googleExchangeStarted.current = true;
+      setGoogleBusy(true);
+      window.history.replaceState({}, "", window.location.pathname);
+      void (async () => {
+        try {
+          const res = await apiClient.auth.googleExchange(googleCode);
+          if (!res.data || res.error) {
+            toast.error(res.error ?? "Google sign-in failed. Please try again.");
+            setGoogleBusy(false);
+            return;
+          }
+          const createdAt = res.data.createdAt || new Date().toISOString();
+          const inviteCode = res.data.inviteCode || "";
+          const adminMemberId = res.data.memberId || `mem_${res.data.userId.slice(0, 8)}`;
+          setAdminSession({
+            userId: res.data.userId,
+            email: res.data.email,
+            name: res.data.name,
+            messId: res.data.messId,
+            memberId: adminMemberId,
+            token: res.data.token,
+            inviteCode,
+            createdAt,
+          });
+          if (res.data.isNewUser) {
+            saveStoredMess(res.data.messId, {
+              mess: {
+                id: res.data.messId,
+                owner_id: res.data.userId,
+                name: res.data.messName || "My Mess",
+                address: "",
+                manager: res.data.name,
+                start_day: 1,
+                currency: res.data.currency || "BDT (\u09f3)",
+                invite_code: inviteCode,
+                show_invite_to_members: true,
+                meal_categories: [
+                  "Rice",
+                  "Vegetables",
+                  "Fish & meat",
+                  "Eggs",
+                  "Cooking oil",
+                  "Spices",
+                  "Other food",
+                ],
+                household_categories: [
+                  "Wi-Fi",
+                  "Electricity",
+                  "Gas",
+                  "Water",
+                  "Cleaning",
+                  "Other household",
+                ],
+              },
+              members: [
+                {
+                  id: adminMemberId,
+                  user_id: res.data.userId,
+                  role: "admin",
+                  name: res.data.name,
+                  phone: "",
+                  room: "A-1",
+                  joined: createdAt.slice(0, 10),
+                  status: "active",
+                  tone: "primary",
+                },
+              ],
+              meals: [],
+              expenses: [],
+              payments: [],
+              notifications: [],
+            });
+          }
+          await qc.invalidateQueries();
+          toast.success(
+            res.data.isNewUser
+              ? `Welcome, ${res.data.name}! Your mess is ready.`
+              : `Welcome back, ${res.data.name}!`,
+          );
+          navigate({ to: "/dashboard", replace: true });
+        } catch {
+          toast.error("Google sign-in failed. Please try again.");
+          setGoogleBusy(false);
+        }
+      })();
+      return;
+    }
+
     const session = getAdminSession();
     if (session) {
       navigate({ to: "/dashboard", replace: true });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navigate]);
 
   const handleSignIn = async (e: React.FormEvent) => {
@@ -204,6 +309,17 @@ function AuthPage() {
     }
   };
 
+  const handleGoogleSignIn = () => {
+    setGoogleBusy(true);
+    const params = new URLSearchParams();
+    if (mode === "signup") {
+      if (messName.trim()) params.set("messName", messName.trim());
+      if (currency) params.set("currency", currency);
+    }
+    const query = params.toString();
+    window.location.assign(`${getApiBaseUrl() ?? ""}/api/auth/google${query ? `?${query}` : ""}`);
+  };
+
   const fillDemo = () => {
     setEmail("admin@mess.com");
     setPassword("password123");
@@ -255,6 +371,45 @@ function AuthPage() {
           >
             Create Account
           </button>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="lg"
+          disabled={busy || googleBusy}
+          onClick={handleGoogleSignIn}
+          className="mt-6 h-11 w-full rounded-xl text-sm font-semibold gap-2.5 bg-background"
+        >
+          {googleBusy ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.5 12.27c0-.85-.08-1.66-.22-2.45H12v4.64h6.45a5.52 5.52 0 0 1-2.4 3.58v2.97h3.88c2.27-2.09 3.57-5.17 3.57-8.74Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.96-1.07 7.94-2.91l-3.88-2.97c-1.08.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.71-4.95H1.29v3.07A11.99 11.99 0 0 0 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.29 14.32a7.2 7.2 0 0 1 0-4.64V6.61H1.29a12 12 0 0 0 0 10.78l4-3.07Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.73c1.76 0 3.35.61 4.6 1.8l3.42-3.42A11.98 11.98 0 0 0 12 0 11.99 11.99 0 0 0 1.29 6.61l4 3.07C6.23 6.84 8.88 4.73 12 4.73Z"
+              />
+            </svg>
+          )}
+          {googleBusy ? "Connecting to Google\u2026" : "Continue with Google"}
+        </Button>
+
+        <div className="mt-5 flex items-center gap-3" aria-hidden="true">
+          <span className="h-px flex-1 bg-border" />
+          <span className="text-xs font-medium text-muted-foreground">or use email</span>
+          <span className="h-px flex-1 bg-border" />
         </div>
 
         {mode === "signin" ? (
@@ -444,7 +599,7 @@ function AuthPage() {
         </div>
 
         <p className="mt-3 text-center text-xs text-muted-foreground">
-          Direct email authentication — no third-party OAuth required.
+          Sign in with Google, or use your email and password.
         </p>
       </div>
     </div>

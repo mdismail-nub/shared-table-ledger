@@ -42,7 +42,7 @@ interface MessLookupResult {
   currency?: string;
   meal_categories?: string[];
   household_categories?: string[];
-  members: Array<{ id: string; name: string; status?: string }>;
+  members: Array<{ id: string; name: string; status?: string | undefined }>;
 }
 
 function Welcome() {

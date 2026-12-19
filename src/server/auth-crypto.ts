@@ -9,6 +9,10 @@ export interface JwtClaims {
   expiresAt: number;
 }
 
+export function getSigningSecret(): string {
+  return getJwtSecret();
+}
+
 function getJwtSecret(): string {
   const configured = process.env["JWT_SECRET"]?.trim();
   if (configured) return configured;

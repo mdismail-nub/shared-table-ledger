@@ -11,6 +11,19 @@ import {
   type JwtClaims,
 } from "./auth-crypto.ts";
 import { checkDatabaseStatus, dbRepo, type DbMess } from "./db.ts";
+import {
+  buildGoogleAuthUrl,
+  decodeStateCookie,
+  encodeStateCookie,
+  exchangeCodeForIdToken,
+  getGoogleConfig,
+  isGoogleConfigured,
+  readCookie,
+  verifyGoogleIdToken,
+} from "./google-auth.ts";
+
+const GOOGLE_STATE_COOKIE = "google_oauth_state";
+const GOOGLE_EXCHANGE_ROLES = new Set(["google_exchange", "google_exchange_new"]);
 
 const startedAt = Date.now();
 
@@ -146,7 +159,12 @@ async function authenticate(
   const authSession = await dbRepo.getAuthSessionByTokenHash(tokenHash);
   if (authSession) {
     const now = Math.floor(Date.now() / 1000);
-    if (authSession.revoked || authSession.expires_at <= now) {
+    // One-time Google exchange codes are not API credentials.
+    if (
+      authSession.revoked ||
+      authSession.expires_at <= now ||
+      GOOGLE_EXCHANGE_ROLES.has(authSession.role)
+    ) {
       return null;
     }
     return {
@@ -271,6 +289,43 @@ async function buildWorkspacePayload(mess: DbMess, month: string, claims: JwtCla
     myMemberId,
     userId: isGuestMember ? myMemberId : (claims?.userId ?? myMemberId ?? null),
   };
+}
+
+function redirectResponse(location: string, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(null, { status: 302, headers: { Location: location, ...extraHeaders } });
+}
+
+function googleErrorRedirect(request: Request, error: string): Response {
+  const origin = new URL(request.url).origin;
+  return redirectResponse(`${origin}/auth?error=${encodeURIComponent(error)}`, {
+    "Set-Cookie": `${GOOGLE_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/auth/google; Max-Age=0`,
+  });
+}
+
+async function issueAdminSession(user: {
+  id: string;
+  role: string;
+  mess_id: string;
+  memberId?: string | null | undefined;
+}): Promise<string> {
+  const token = createJwtToken({
+    userId: user.id,
+    role: user.role,
+    messId: user.mess_id,
+    memberId: user.memberId ?? undefined,
+  });
+  await dbRepo.createAuthSession({
+    id: generateUuid(),
+    token_hash: sha256(token),
+    user_id: user.id,
+    mess_id: user.mess_id,
+    member_id: user.memberId ?? null,
+    role: user.role,
+    expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
+    revoked: false,
+    created_at: new Date().toISOString(),
+  });
+  return token;
 }
 
 export async function handleApiRequest(request: Request): Promise<Response> {
@@ -467,6 +522,186 @@ export async function handleApiRequest(request: Request): Promise<Response> {
         await dbRepo.revokeSessionByToken(token, sha256(token));
       }
       return jsonResponse(request, { success: true });
+    }
+
+    // 2c. Auth: Google Sign-In status (lets the UI explain setup state)
+    if (pathname === "/api/auth/google/status" && method === "GET") {
+      return jsonResponse(request, { configured: isGoogleConfigured() });
+    }
+
+    // 2d. Auth: Start Google Sign-In (OpenID Connect authorization code flow)
+    if (pathname === "/api/auth/google" && method === "GET") {
+      const config = getGoogleConfig(request);
+      if (!config) return googleErrorRedirect(request, "google_not_configured");
+
+      const messNameParam = url.searchParams.get("messName")?.trim().slice(0, 80);
+      const currencyParam = url.searchParams.get("currency")?.trim().slice(0, 20);
+      const state = generateSecureToken(24);
+      const nonce = generateSecureToken(24);
+      const cookieValue = encodeStateCookie({
+        state,
+        nonce,
+        messName: messNameParam || undefined,
+        currency: currencyParam || undefined,
+        exp: Math.floor(Date.now() / 1000) + 600,
+      });
+      const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+      return redirectResponse(buildGoogleAuthUrl(config, state, nonce), {
+        "Set-Cookie": `${GOOGLE_STATE_COOKIE}=${encodeURIComponent(cookieValue)}; HttpOnly; SameSite=Lax; Path=/api/auth/google; Max-Age=600${secure}`,
+      });
+    }
+
+    // 2e. Auth: Google Sign-In callback
+    if (pathname === "/api/auth/google/callback" && method === "GET") {
+      const config = getGoogleConfig(request);
+      if (!config) return googleErrorRedirect(request, "google_not_configured");
+      if (url.searchParams.get("error")) {
+        return googleErrorRedirect(request, "google_cancelled");
+      }
+      const code = url.searchParams.get("code");
+      const stateParam = url.searchParams.get("state");
+      const statePayload = decodeStateCookie(readCookie(request, GOOGLE_STATE_COOKIE));
+      if (!code || !statePayload || statePayload.state !== stateParam) {
+        return googleErrorRedirect(request, "google_failed");
+      }
+
+      let profile;
+      try {
+        const idToken = await exchangeCodeForIdToken(config, code);
+        profile = await verifyGoogleIdToken(idToken, {
+          clientId: config.clientId,
+          nonce: statePayload.nonce,
+        });
+      } catch {
+        return googleErrorRedirect(request, "google_failed");
+      }
+
+      // Existing account with this (Google-verified) email: sign in to it.
+      // No duplicate account is created and linking only ever happens on a
+      // verified email, so this cannot be used to take over an account.
+      let user = await dbRepo.getUserByEmail(profile.email);
+      let isNewUser = false;
+      let memberId: string | null = null;
+
+      if (!user) {
+        isNewUser = true;
+        const userId = generateUuid();
+        const messId = generateUuid();
+        memberId = generateUuid();
+        const firstName = profile.name.split(/\s+/)[0] || "My";
+        const messName =
+          statePayload.messName && statePayload.messName.length >= 2
+            ? statePayload.messName
+            : `${firstName}'s Mess`;
+        const currency = statePayload.currency || "BDT (৳)";
+        const nowIso = new Date().toISOString();
+
+        await dbRepo.createMess({
+          id: messId,
+          owner_id: userId,
+          name: messName,
+          address: "",
+          manager: profile.name,
+          start_day: 1,
+          currency,
+          invite_code: generateInviteCode(),
+          show_invite_to_members: true,
+          created_at: nowIso,
+        });
+        await dbRepo.addMember({
+          id: memberId,
+          mess_id: messId,
+          user_id: userId,
+          role: "admin",
+          name: profile.name,
+          phone: "",
+          room: "A-1",
+          joined: currentDate(),
+          status: "active",
+          tone: "primary",
+          created_at: nowIso,
+        });
+        await dbRepo.createUser({
+          id: userId,
+          email: profile.email,
+          // Random unusable password: Google accounts sign in with Google.
+          password_hash: hashPassword(generateSecureToken(32)),
+          name: profile.name,
+          mess_id: messId,
+          role: "admin",
+          created_at: nowIso,
+        });
+        user = await dbRepo.getUserByEmail(profile.email);
+        if (!user) return googleErrorRedirect(request, "google_failed");
+      } else {
+        const members = await dbRepo.getMembersByMessId(user.mess_id);
+        memberId = members.find((m) => m.user_id === user!.id || m.role === "admin")?.id ?? null;
+      }
+
+      // Hand the browser a one-time, 2-minute exchange code instead of the
+      // session token itself, so no credential sits in the URL/history.
+      const exchangeCode = generateSecureToken(32);
+      await dbRepo.createAuthSession({
+        id: generateUuid(),
+        token_hash: sha256(exchangeCode),
+        user_id: user.id,
+        mess_id: user.mess_id,
+        member_id: memberId,
+        role: isNewUser ? "google_exchange_new" : "google_exchange",
+        expires_at: Math.floor(Date.now() / 1000) + 120,
+        revoked: false,
+        created_at: new Date().toISOString(),
+      });
+
+      const origin = new URL(request.url).origin;
+      return redirectResponse(`${origin}/auth?google_code=${exchangeCode}`, {
+        "Set-Cookie": `${GOOGLE_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/auth/google; Max-Age=0`,
+      });
+    }
+
+    // 2f. Auth: Exchange the one-time Google code for a normal session
+    if (pathname === "/api/auth/google/exchange" && method === "POST") {
+      const body = await readJsonBody(request);
+      const code = String(body?.["code"] ?? "").trim();
+      if (!code) return errResponse(request, "Missing sign-in code", 400);
+
+      const exchange = await dbRepo.getAuthSessionByTokenHash(sha256(code));
+      const now = Math.floor(Date.now() / 1000);
+      if (
+        !exchange ||
+        exchange.revoked ||
+        exchange.expires_at <= now ||
+        !GOOGLE_EXCHANGE_ROLES.has(exchange.role)
+      ) {
+        return errResponse(request, "This Google sign-in link has expired. Please try again.", 401);
+      }
+      // Single use: revoke before issuing the real session.
+      await dbRepo.revokeSessionByToken(code, sha256(code));
+
+      const user = await dbRepo.getUserById(exchange.user_id);
+      if (!user) return errResponse(request, "Account not found", 401);
+      const mess = await dbRepo.getMessById(user.mess_id);
+      const token = await issueAdminSession({
+        id: user.id,
+        role: user.role,
+        mess_id: user.mess_id,
+        memberId: exchange.member_id,
+      });
+
+      return jsonResponse(request, {
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        messId: user.mess_id,
+        role: user.role,
+        memberId: exchange.member_id,
+        token,
+        inviteCode: mess?.invite_code ?? "",
+        messName: mess?.name ?? "",
+        currency: mess?.currency ?? "BDT (৳)",
+        isNewUser: exchange.role === "google_exchange_new",
+        createdAt: user.created_at,
+      });
     }
 
     // 3. Auth: Create Guest/Member Session

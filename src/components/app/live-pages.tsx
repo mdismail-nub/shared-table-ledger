@@ -1333,7 +1333,13 @@ export function MealsPage() {
   );
 }
 
-function PaymentList({ limit, memberId }: { limit?: number; memberId?: string }) {
+function PaymentList({
+  limit,
+  memberId,
+}: {
+  limit?: number | undefined;
+  memberId?: string | undefined;
+}) {
   const w = useWorkspace();
   const pendingIds = usePendingEntities();
   const save = useSave(
