@@ -241,6 +241,28 @@ export const apiClient = {
         body: JSON.stringify(credentials),
       });
     },
+    async googleStatus() {
+      return request<{ configured: boolean }>("/api/auth/google/status", { method: "GET" });
+    },
+    async googleExchange(code: string) {
+      return request<{
+        userId: string;
+        email: string;
+        name: string;
+        messId: string;
+        role: string;
+        memberId?: string | null;
+        token: string;
+        inviteCode?: string;
+        messName?: string;
+        currency?: string;
+        isNewUser?: boolean;
+        createdAt?: string;
+      }>("/api/auth/google/exchange", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+    },
     async logout() {
       return request<{ success: boolean }>("/api/auth/logout", {
         method: "POST",

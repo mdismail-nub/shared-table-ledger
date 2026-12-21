@@ -83,3 +83,38 @@ npm test
 ### Vercel Deployment
 1. Push the repository to GitHub and import into Vercel (uses `NITRO_PRESET=vercel` when `VERCEL=1`).
 2. Set `DATABASE_URL` (recommended for persistent multi-user data across serverless invocations) and `JWT_SECRET` in Vercel Environment Variables.
+
+---
+
+## 5. Google Sign-In Setup
+
+The auth page has a **Continue with Google** button (sign-in and create-account).
+It uses the OpenID Connect authorization-code flow against the built-in
+`/api/*` backend and issues the same session as email sign-in. A new Google
+user gets a new mess (using the mess name/currency typed on the create-account
+form, if provided); an existing account with the same Google-verified email is
+signed in to that account — no duplicate is created.
+
+To activate it (one-time, free):
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) → create or
+   select a project → **APIs & Services → OAuth consent screen**: choose
+   **External**, fill in the app name and your support email, and publish it.
+2. **APIs & Services → Credentials → Create credentials → OAuth client ID** →
+   application type **Web application**.
+3. Under **Authorized JavaScript origins** add your site origins, e.g.
+   `http://localhost:3000` and `https://your-production-domain`.
+4. Under **Authorized redirect URIs** add exactly:
+   - `http://localhost:3000/api/auth/google/callback` (local development)
+   - `https://your-production-domain/api/auth/google/callback` (production)
+5. Copy the **Client ID** and **Client secret** into your environment
+   (Vercel → Project → Settings → Environment Variables, and `.env` locally):
+
+   ```bash
+   GOOGLE_CLIENT_ID=<your client id>
+   GOOGLE_CLIENT_SECRET=<your client secret>
+   # GOOGLE_REDIRECT_URI=  # optional; only if the callback differs from your domain
+   ```
+
+6. Redeploy. Until these variables are set, the Google button shows a clear
+   "not set up yet" message and email sign-in keeps working.
